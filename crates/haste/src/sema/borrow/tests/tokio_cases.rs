@@ -532,3 +532,45 @@ fn iter_env_only_matches_exact_adt_item_not_plain_name() {
     .expect_err("b::Iter with Item = &'a u8 must not inherit a::Iter's Item = u8");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn type_macro_via_body_local_use_and_body_mod_glob_reexport() {
+    use super::soundness_p0::{
+        MIN_CORE_TRAITS, find_app_item, load_borrow_fixture, run_borrow_on_item,
+    };
+    let app_src = concat!(
+        "pub mod plumbing {\n",
+        "    #[macro_export]\n",
+        "    macro_rules! ret_mode_ty {\n",
+        "        ($t:ty) => { $t };\n",
+        "    }\n",
+        "    pub use crate::ret_mode_ty;\n",
+        "}\n",
+        "pub struct Handle;\n",
+        "const _: () = {\n",
+        "    use crate::plumbing as zalsa_;\n",
+        "    impl Handle {\n",
+        "        pub fn get(&self) -> zalsa_::ret_mode_ty!(u32) { 7 }\n",
+        "    }\n",
+        "};\n",
+        "pub fn check_all() -> u32 {\n",
+        "    mod rules {\n",
+        "        pub mod visible {\n",
+        "            pub fn r#grammar_rules() -> u32 { 35 }\n",
+        "        }\n",
+        "        pub use self::visible::*;\n",
+        "    }\n",
+        "    Handle.get() + rules::r#grammar_rules()\n",
+        "}\n",
+    );
+    let (dir, outline, names) = load_borrow_fixture(
+        "body_local_macro_and_glob",
+        "2021",
+        MIN_CORE_TRAITS,
+        app_src,
+    );
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(&mut cx, find_app_item(&outline, "check_all"), Substs::EMPTY)
+        .expect("body-local type macro and body-local mod glob re-export must type-check");
+    let _ = std::fs::remove_dir_all(&dir);
+}
