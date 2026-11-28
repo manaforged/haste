@@ -38,8 +38,8 @@ fn use_entries(
 
 fn is_use_path_token(src: &Source, at: u32) -> bool {
     is_name(src.kind(at))
-        || src.kind(at) == TokenKind::Colon
-        || (src.kind(at) == TokenKind::Dollar && src.dollar(at).is_some())
+        || matches!(src.kind(at), TokenKind::Colon)
+        || (matches!(src.kind(at), TokenKind::Dollar) && src.dollar(at).is_some())
 }
 
 fn use_entry(
@@ -68,8 +68,8 @@ fn use_entry(
             return true;
         }
         if to > from + 3
-            && src.kind(to - 2) == TokenKind::Colon
-            && src.kind(to - 3) == TokenKind::Colon
+            && matches!(src.kind(to - 2), TokenKind::Colon)
+            && matches!(src.kind(to - 3), TokenKind::Colon)
             && is_name(src.kind(to - 4))
             && pathlike(from..to - 3)
         {
@@ -100,9 +100,9 @@ impl Writer {
         let mut end = at + 1;
         while src.kind(end) != TokenKind::Semi {
             if src.text(end) == "*"
-                && src.kind(end + 1) == TokenKind::Semi
+                && matches!(src.kind(end + 1), TokenKind::Semi)
                 && end >= at + 4
-                && src.kind(end - 1) == TokenKind::Colon
+                && matches!(src.kind(end - 1), TokenKind::Colon)
                 && src.kind(end - 2) == TokenKind::Colon
             {
                 let mut copy = Tokens::default();
@@ -110,8 +110,9 @@ impl Writer {
                 self.globs.push(copy.finish(src.path.clone())?);
                 return Ok(Some(end + 2));
             }
-            if src.kind(end) == TokenKind::OpenBrace
-                && (end == at + 1 || (end >= at + 3 && src.kind(end - 1) == TokenKind::Colon))
+            if matches!(src.kind(end), TokenKind::OpenBrace)
+                && (end == at + 1
+                    || (end >= at + 3 && matches!(src.kind(end - 1), TokenKind::Colon)))
             {
                 return self.note_use_group(src, (at + 1, end));
             }
@@ -212,7 +213,9 @@ impl Writer {
         let orig = plain(src.text(at + 2));
         let (alias, end) = match (src.text(at + 3), src.kind(at + 3)) {
             (_, TokenKind::Semi) => (orig, at + 4),
-            ("as", _) if is_name(src.kind(at + 4)) && src.kind(at + 5) == TokenKind::Semi => {
+            ("as", _)
+                if is_name(src.kind(at + 4)) && matches!(src.kind(at + 5), TokenKind::Semi) =>
+            {
                 (plain(src.text(at + 4)), at + 6)
             }
             _ => return None,
@@ -287,7 +290,7 @@ impl Writer {
         if depth < 8
             && last > 0
             && is_name(src.kind(0))
-            && src.kind(1) == TokenKind::Colon
+            && matches!(src.kind(1), TokenKind::Colon)
             && src.dollar(0).is_none()
         {
             let first = plain(src.text(0));

@@ -56,19 +56,19 @@ impl<'s> Run<'s> {
 pub(super) fn call_path(src: &Source, bang: u32, from: u32) -> Option<(u32, u32)> {
     let name = bang.checked_sub(1).filter(|name| *name >= from)?;
     let kind = src.kind(name);
-    if !is_name(kind) || (kind == TokenKind::Ident && RESERVED.contains(&src.text(name))) {
+    if !is_name(kind) || (matches!(kind, TokenKind::Ident) && RESERVED.contains(&src.text(name))) {
         return None;
     }
     let mut start = name;
     while start >= from + 3
-        && src.kind(start - 1) == TokenKind::Colon
-        && src.kind(start - 2) == TokenKind::Colon
+        && matches!(src.kind(start - 1), TokenKind::Colon)
+        && matches!(src.kind(start - 2), TokenKind::Colon)
         && path_word(src, start - 3)
     {
         start -= 3;
     }
     if start >= from + 2
-        && src.kind(start - 1) == TokenKind::Colon
+        && matches!(src.kind(start - 1), TokenKind::Colon)
         && src.kind(start - 2) == TokenKind::Colon
     {
         start -= 2;
@@ -82,7 +82,7 @@ pub(super) fn call_path(src: &Source, bang: u32, from: u32) -> Option<(u32, u32)
 fn path_word(src: &Source, at: u32) -> bool {
     let kind = src.kind(at);
     is_name(kind)
-        && (kind != TokenKind::Ident
+        && (!matches!(kind, TokenKind::Ident)
             || !RESERVED.contains(&src.text(at))
             || PATH_KEYWORDS.contains(&src.text(at)))
 }
@@ -153,7 +153,7 @@ impl Writer {
         src: &Source,
         path: (u32, u32),
     ) -> Option<ItemRef> {
-        let mark_at = if src.kind(path.0) == TokenKind::Colon && path.0 + 2 <= path.1 {
+        let mark_at = if matches!(src.kind(path.0), TokenKind::Colon) && path.0 + 2 <= path.1 {
             path.0 + 2
         } else {
             path.0
@@ -189,12 +189,12 @@ impl Writer {
 
     fn step(&mut self, cx: &mut Context<'_>, run: Run<'_>, at: u32) -> Result<u32> {
         let src = run.src;
-        if src.kind(at) == TokenKind::Pound
+        if matches!(src.kind(at), TokenKind::Pound)
             && let Some(next) = self.module_file(cx, run, at)?
         {
             return Ok(next);
         }
-        if src.kind(at) == TokenKind::Pound
+        if matches!(src.kind(at), TokenKind::Pound)
             && let Some(next) = self.configured_out(cx, src, at)
         {
             return Ok(next);
@@ -246,7 +246,7 @@ impl Writer {
         while is_name(src.kind(end)) || src.kind(end) == TokenKind::Colon {
             end += 1;
         }
-        (end > word && src.kind(end) == TokenKind::Bang && opens(src.kind(end + 1)))
+        (end > word && matches!(src.kind(end), TokenKind::Bang) && opens(src.kind(end + 1)))
             .then(|| src.pair(end + 1) + 1)
     }
 

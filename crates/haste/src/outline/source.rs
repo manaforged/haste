@@ -40,7 +40,13 @@ impl Token {
         token
     }
 
+    #[inline]
+    pub(crate) fn byte_len(self) -> u32 {
+        self.len & !JOINT
+    }
+
     /// The byte offset just past the token.
+    #[inline]
     fn end(self) -> u32 {
         self.start + (self.len & !JOINT)
     }
@@ -282,7 +288,9 @@ impl Source {
             .bytes()
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-        (from..to).any(|at| (!ident || self.kind(at) == TokenKind::Ident) && self.text(at) == word)
+        (from..to).any(|at| {
+            (!ident || matches!(self.kind(at), TokenKind::Ident)) && self.text(at) == word
+        })
     }
 
     /// The text of token `at`.
@@ -294,6 +302,37 @@ impl Source {
         };
         let end = start + (raw_len & !JOINT);
         &src.text[start as usize..end as usize]
+    }
+
+    #[inline]
+    pub(crate) fn is_ident_word(&self, at: u32, word: &str) -> bool {
+        let (src, local) = self.layer(at);
+        let Some(token) = src.tokens.at(local) else {
+            return false;
+        };
+        if !matches!(token.kind, TokenKind::Ident) {
+            return false;
+        }
+        let len = token.byte_len() as usize;
+        if len != word.len() {
+            return false;
+        }
+        let start = token.start as usize;
+        &src.text.as_str().as_bytes()[start..start + len] == word.as_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn word_text(&self, at: u32) -> &str {
+        let (src, local) = self.layer(at);
+        let Some(token) = src.tokens.at(local) else {
+            return "";
+        };
+        if !matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent) {
+            return "";
+        }
+        let start = token.start as usize;
+        let end = start + token.byte_len() as usize;
+        &src.text[start..end]
     }
 
     /// The source text from the start of token `from` to the end of token `to`, inclusive, within the layer of `from`.
@@ -462,31 +501,48 @@ impl Source {
     /// Each opaque fragment of `self` that lies within `from..to`.
     pub fn opaques_in(&self, from: u32, to: u32) -> Vec<(u32, u32, Frag)> {
         let mut found = Vec::new();
-        if from >= to {
-            return found;
+        self.push_opaques_in(from, to, from, &mut found);
+        found
+    }
+
+    #[inline]
+    pub(crate) fn push_opaques_in(
+        &self,
+        from: u32,
+        to: u32,
+        dst_base: u32,
+        out: &mut Vec<(u32, u32, Frag)>,
+    ) {
+        if from >= to || (self.opaque.is_empty() && self.base.is_none()) {
+            return;
         }
+        let start_len = out.len();
         if from < self.offset
             && let Some(base) = &self.base
         {
-            layer_opaques(
-                &base.source.opaque,
-                (from, to.min(self.offset)),
-                0,
-                &mut found,
-            );
+            layer_opaques(&base.source.opaque, (from, to.min(self.offset)), 0, out);
         }
-        if to > self.offset {
+        if to > self.offset && !self.opaque.is_empty() {
             layer_opaques(
                 &self.opaque,
                 (from.saturating_sub(self.offset), to - self.offset),
                 self.offset,
-                &mut found,
+                out,
             );
         }
-        found
+        if dst_base != from {
+            for entry in &mut out[start_len..] {
+                entry.0 = dst_base + (entry.0 - from);
+                entry.1 = dst_base + (entry.1 - from);
+            }
+        }
     }
 
+    #[inline]
     fn own_mark(&self, local: u32) -> Option<Mark> {
+        if self.marks.is_empty() {
+            return None;
+        }
         self.marks
             .binary_search_by_key(&local, |(token, _)| *token)
             .ok()

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rustc_lexer::TokenKind;
 
-use super::cursor::{Cursor, is_name};
+use super::cursor::{Cursor, SmallIds, is_name};
 use super::{Args, Bound, GenericArg, Path, PathId, Segment, Ty};
 use crate::outline::rules::Frag;
 use crate::outline::source::opens;
@@ -32,7 +32,7 @@ impl Cursor<'_> {
             None
         };
         let global = qself.is_none() && self.eat("::");
-        let mut segments = Vec::new();
+        let mut segments = SmallIds::new();
         if qself.is_some() {
             self.expect("::")?;
         }
@@ -43,7 +43,7 @@ impl Cursor<'_> {
             }
             self.at += 2;
         }
-        let segments = self.list(&segments);
+        let segments = self.list(segments.as_slice());
         Ok(self.push_path(Path {
             qself,
             global,
@@ -88,10 +88,10 @@ impl Cursor<'_> {
         if self.punct("<") && !self.punct("<=") {
             return Ok(Some(self.angle()?));
         }
-        if self.punct("::") && self.kind_at(self.at + 2) == TokenKind::OpenParen {
+        if self.punct("::") && matches!(self.kind_at(self.at + 2), TokenKind::OpenParen) {
             self.at += 2;
         }
-        if self.kind() == TokenKind::OpenParen {
+        if matches!(self.kind(), TokenKind::OpenParen) {
             return Ok(Some(self.paren_args()?));
         }
         Ok(None)
@@ -117,7 +117,7 @@ impl Cursor<'_> {
     /// Parses `<...>` generic arguments.
     pub fn angle(&mut self) -> Result<Args> {
         self.expect("<")?;
-        let mut args = Vec::new();
+        let mut args = SmallIds::new();
         while !self.punct(">") {
             args.push(self.generic_arg()?);
             if !self.eat(",") {
@@ -125,14 +125,14 @@ impl Cursor<'_> {
             }
         }
         self.expect(">")?;
-        let list = self.list(&args);
+        let list = self.list(args.as_slice());
         Ok(Args::Angle(list))
     }
 
     fn generic_arg(&mut self) -> Result<u32> {
         let arg = if let Some(lifetime) = self.lifetime() {
             GenericArg::Lifetime(lifetime)
-        } else if self.kind() == TokenKind::OpenBrace
+        } else if matches!(self.kind(), TokenKind::OpenBrace)
             || matches!(self.kind(), TokenKind::Literal { .. })
             || self.punct("-")
             || self.is_word("true")
@@ -195,7 +195,7 @@ impl Cursor<'_> {
             return Ok(GenericArg::Constraint { name, bounds });
         }
         self.expect("=")?;
-        let ty = if self.kind() == TokenKind::OpenBrace
+        let ty = if matches!(self.kind(), TokenKind::OpenBrace)
             || matches!(self.kind(), TokenKind::Literal { .. })
         {
             let value = self.const_arg()?;
@@ -208,45 +208,56 @@ impl Cursor<'_> {
 
     /// Parses a `+`-separated list of bounds.
     pub fn bounds(&mut self) -> Result<super::List> {
-        let mut bounds = Vec::new();
+        let mut bounds = SmallIds::new();
         while self.bound_start() {
             bounds.push(self.bound()?);
             if !self.eat("+") {
                 break;
             }
         }
-        Ok(self.list(&bounds))
+        Ok(self.list(bounds.as_slice()))
     }
 
+    #[inline]
     fn bound_start(&self) -> bool {
-        matches!(
-            self.kind(),
-            TokenKind::Lifetime { .. } | TokenKind::OpenParen | TokenKind::OpenBracket
-        ) || self.punct("?")
-            || self.punct("~")
-            || self.punct("::")
-            || self.punct("<")
-            || self.punct("$")
-            || is_name(self.kind())
+        match self.kind() {
+            TokenKind::Ident
+            | TokenKind::RawIdent
+            | TokenKind::Lifetime { .. }
+            | TokenKind::RawLifetime
+            | TokenKind::OpenParen
+            | TokenKind::OpenBracket
+            | TokenKind::Question
+            | TokenKind::Tilde
+            | TokenKind::Lt
+            | TokenKind::Dollar => true,
+            TokenKind::Colon => self.punct("::"),
+            _ => false,
+        }
     }
 
     fn bound(&mut self) -> Result<u32> {
-        let bound = if let Some(lifetime) = self.lifetime() {
-            Bound::Lifetime(lifetime)
-        } else if self.kind() == TokenKind::OpenParen {
-            let open = self.at;
-            let inner = self.inside(open, |cursor| {
-                let list = cursor.bounds()?;
-                Ok(cursor.body.ids[list.start as usize])
-            })?;
-            return Ok(inner);
-        } else if self.is_word("use") && self.punct_at(self.at + 1, "<") {
-            let at = self.at;
-            self.at += 1;
-            self.angle()?;
-            Bound::Use(at)
-        } else {
-            self.trait_bound()?
+        let bound = match self.kind() {
+            TokenKind::Lifetime { .. } | TokenKind::RawLifetime => {
+                let lifetime = self.at;
+                self.at += 1;
+                Bound::Lifetime(lifetime)
+            }
+            TokenKind::OpenParen => {
+                let open = self.at;
+                let inner = self.inside(open, |cursor| {
+                    let list = cursor.bounds()?;
+                    Ok(cursor.body.ids[list.start as usize])
+                })?;
+                return Ok(inner);
+            }
+            TokenKind::Ident if self.is_word("use") && self.punct_at(self.at + 1, "<") => {
+                let at = self.at;
+                self.at += 1;
+                self.angle()?;
+                Bound::Use(at)
+            }
+            _ => self.trait_bound()?,
         };
         self.body.bounds.push(bound);
         Ok(self.body.bounds.len() as u32 - 1)
@@ -256,22 +267,35 @@ impl Cursor<'_> {
         let mut maybe = false;
         let mut constness = false;
         loop {
-            if self.eat("?") {
-                maybe = true;
-            } else if self.eat("~") {
-                self.eat_word("const");
-                constness = true;
-            } else if self.kind() == TokenKind::OpenBracket {
-                self.group();
-                constness = true;
-            } else if self.is_word("const") || self.is_word("async") || self.is_word("unsafe") {
-                constness |= self.is_word("const");
-                self.at += 1;
-            } else if self.is_word("for") && self.punct_at(self.at + 1, "<") {
-                self.at += 1;
-                self.angle()?;
-            } else {
-                break;
+            match self.kind() {
+                TokenKind::Question => {
+                    self.at += 1;
+                    maybe = true;
+                }
+                TokenKind::Tilde => {
+                    self.at += 1;
+                    self.eat_word("const");
+                    constness = true;
+                }
+                TokenKind::OpenBracket => {
+                    self.group();
+                    constness = true;
+                }
+                TokenKind::Ident => match self.src.text(self.at) {
+                    "const" => {
+                        constness = true;
+                        self.at += 1;
+                    }
+                    "async" | "unsafe" => {
+                        self.at += 1;
+                    }
+                    "for" if self.punct_at(self.at + 1, "<") => {
+                        self.at += 1;
+                        self.angle()?;
+                    }
+                    _ => break,
+                },
+                _ => break,
             }
         }
         if self.eat("!") {

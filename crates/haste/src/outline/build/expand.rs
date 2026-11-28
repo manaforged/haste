@@ -421,13 +421,13 @@ pub(crate) fn spelled_fragment(src: &Source, (from, to): (u32, u32)) -> String {
         }
         let mut open = op_from;
         while open + 1 < op_to
-            && src.kind(open) == TokenKind::Pound
+            && matches!(src.kind(open), TokenKind::Pound)
             && src.kind(open + 1) == TokenKind::OpenBracket
         {
             open = src.pair(open + 1) + 1;
         }
         if open + 1 < op_to
-            && src.kind(open) == TokenKind::OpenParen
+            && matches!(src.kind(open), TokenKind::OpenParen)
             && src.pair(open) == op_to - 1
             && src.origin(open).is_none()
             && src.origin(op_to - 1).is_none()

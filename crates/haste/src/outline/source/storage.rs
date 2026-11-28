@@ -30,7 +30,16 @@ impl DiskSource {
         }
     }
 
+    #[inline]
     fn load(&self) -> &str {
+        if let Some(loaded) = self.loaded.get() {
+            return loaded;
+        }
+        self.load_cold()
+    }
+
+    #[cold]
+    fn load_cold(&self) -> &str {
         self.loaded.get_or_init(|| {
             let mut text =
                 std::fs::read_to_string(&self.path).expect("readable cached sysroot file");
@@ -294,18 +303,32 @@ impl SourceTokens {
     pub fn as_slice(&self) -> &[Token] {
         match &self.0 {
             TokensRepr::Eager(tokens) => tokens.as_slice(),
-            TokensRepr::Compact {
-                ptr,
-                byte_len,
-                count,
-                decoded,
-                ..
-            } => decoded.get_or_init(|| {
-                // SAFETY: `ptr` is valid for `byte_len` immutable bytes kept alive by `_backing`.
-                let bytes = unsafe { std::slice::from_raw_parts(*ptr, *byte_len) };
-                decode_compact_tokens(bytes, *count).expect("valid sysroot compact token stream")
-            }),
+            TokensRepr::Compact { decoded, .. } => {
+                if let Some(tokens) = decoded.get() {
+                    return tokens.as_slice();
+                }
+                self.decode_compact_cold()
+            }
         }
+    }
+
+    #[cold]
+    fn decode_compact_cold(&self) -> &[Token] {
+        let TokensRepr::Compact {
+            ptr,
+            byte_len,
+            count,
+            decoded,
+            ..
+        } = &self.0
+        else {
+            unreachable!()
+        };
+        decoded.get_or_init(|| {
+            // SAFETY: `ptr` is valid for `byte_len` immutable bytes kept alive by `_backing`.
+            let bytes = unsafe { std::slice::from_raw_parts(*ptr, *byte_len) };
+            decode_compact_tokens(bytes, *count).expect("valid sysroot compact token stream")
+        })
     }
 }
 
@@ -426,21 +449,35 @@ impl SourceMarks {
     pub fn as_slice(&self) -> &[(u32, Mark)] {
         match &self.0 {
             MarksRepr::Eager(marks) => marks.as_slice(),
-            MarksRepr::Compact {
-                ptr,
-                byte_len,
-                count,
-                remap,
-                scope_bit,
-                decoded,
-                ..
-            } => decoded.get_or_init(|| {
-                // SAFETY: `ptr` is valid for `byte_len` immutable bytes kept alive by `_backing`.
-                let bytes = unsafe { std::slice::from_raw_parts(*ptr, *byte_len) };
-                decode_marks_body(*count, bytes, remap, *scope_bit)
-                    .expect("valid sysroot compact mark stream")
-            }),
+            MarksRepr::Compact { decoded, .. } => {
+                if let Some(marks) = decoded.get() {
+                    return marks.as_slice();
+                }
+                self.decode_compact_cold()
+            }
         }
+    }
+
+    #[cold]
+    fn decode_compact_cold(&self) -> &[(u32, Mark)] {
+        let MarksRepr::Compact {
+            ptr,
+            byte_len,
+            count,
+            remap,
+            scope_bit,
+            decoded,
+            ..
+        } = &self.0
+        else {
+            unreachable!()
+        };
+        decoded.get_or_init(|| {
+            // SAFETY: `ptr` is valid for `byte_len` immutable bytes kept alive by `_backing`.
+            let bytes = unsafe { std::slice::from_raw_parts(*ptr, *byte_len) };
+            decode_marks_body(*count, bytes, remap, *scope_bit)
+                .expect("valid sysroot compact mark stream")
+        })
     }
 }
 

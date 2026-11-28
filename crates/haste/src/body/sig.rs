@@ -165,7 +165,7 @@ impl Cursor<'_> {
             return Ok(predicates);
         }
         while !self.done()
-            && self.kind() != TokenKind::OpenBrace
+            && !matches!(self.kind(), TokenKind::OpenBrace)
             && !self.punct(";")
             && !self.punct("=")
         {
@@ -272,7 +272,10 @@ fn has_outer_attr(src: &Source, from: u32, to: u32, wanted: &str) -> bool {
                 at += 1;
             }
             if src.kind(at) == TokenKind::OpenBracket {
-                if !inner && src.kind(at + 1) == TokenKind::Ident && src.text(at + 1) == wanted {
+                if !inner
+                    && matches!(src.kind(at + 1), TokenKind::Ident)
+                    && src.text(at + 1) == wanted
+                {
                     return true;
                 }
                 at = src.pair(at) + 1;

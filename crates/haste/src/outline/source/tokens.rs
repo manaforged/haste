@@ -18,6 +18,7 @@ pub struct Tokens {
     origins: Vec<(u32, u32)>,
 }
 
+#[inline(always)]
 fn is_punct_kind(kind: TokenKind) -> bool {
     !matches!(
         kind,
@@ -57,10 +58,35 @@ impl Tokens {
         self.copy_local(layer, local, layer.own_mark(local as u32));
     }
 
-    /// Copies token `at` of `src` with its spacing, marked as coming from `mark`.
-    pub fn copy_marked(&mut self, src: &Source, at: u32, mark: Option<Mark>) {
+    #[inline]
+    pub(crate) fn copy_def_token(&mut self, src: &Source, at: u32, home: Option<Mark>, scope: u32) {
         let (layer, local) = src.layer(at);
-        self.copy_local(layer, local, mark);
+        let token = layer.tokens.at(local).expect("token index in bounds");
+        let mark = match token.kind {
+            TokenKind::Ident | TokenKind::RawIdent => Some(home.unwrap_or_else(|| {
+                let parent = match layer.own_mark(local as u32) {
+                    Some(Mark::Scope { id, .. }) => id,
+                    _ => 0,
+                };
+                Mark::Scope { id: scope, parent }
+            })),
+            TokenKind::Literal { .. } => {
+                let parent = match layer.own_mark(local as u32) {
+                    Some(Mark::Scope { id, .. }) => id,
+                    _ => 0,
+                };
+                Some(Mark::Scope { id: scope, parent })
+            }
+            _ => None,
+        };
+        if let Some(mark) = mark {
+            self.marks.push((self.tokens.len() as u32, mark));
+        }
+        self.append(
+            token.kind,
+            &layer.text[token.start as usize..token.end() as usize],
+            token.joint(),
+        );
     }
 
     fn copy_local(&mut self, layer: &Source, local: usize, mark: Option<Mark>) {
@@ -171,10 +197,7 @@ impl Tokens {
             let hi = (to - src.offset) as usize;
             self.copy_layer_range(src, lo, hi);
         }
-        for (op_from, op_to, frag) in src.opaques_in(from, to) {
-            self.opaque
-                .push((base + (op_from - from), base + (op_to - from), frag));
-        }
+        src.push_opaques_in(from, to, base, &mut self.opaque);
     }
 
     fn copy_layer_range(&mut self, layer: &Source, lo: usize, hi: usize) {
@@ -183,6 +206,28 @@ impl Tokens {
         }
         let slice = &layer.tokens.as_slice()[lo..hi];
         let base_dst = self.tokens.len() as u32;
+        if slice.len() == 1 {
+            let token = slice[0];
+            if let Some(mark) = layer.own_mark(lo as u32) {
+                self.marks.push((base_dst, mark));
+            }
+            match &layer.origins {
+                Origins::Read => self.origins.push((base_dst, token.start)),
+                Origins::Copied(v) if !v.is_empty() => {
+                    if let Ok(idx) = v.binary_search_by_key(&(lo as u32), |&(t, _)| t) {
+                        self.origins.push((base_dst, v[idx].1));
+                    }
+                }
+                Origins::Copied(_) => {}
+            }
+            let layer_text = layer.text.as_str();
+            self.append(
+                token.kind,
+                &layer_text[token.start as usize..token.end() as usize],
+                token.joint(),
+            );
+            return;
+        }
         if !layer.marks.is_empty() {
             let mut mark_idx = layer.marks.partition_point(|&(t, _)| (t as usize) < lo);
             while let Some(&(t, mark)) = layer.marks.get(mark_idx) {
@@ -195,10 +240,12 @@ impl Tokens {
         }
         match &layer.origins {
             Origins::Read => {
-                self.origins.reserve(slice.len());
-                for (offset, &token) in slice.iter().enumerate() {
-                    self.origins.push((base_dst + offset as u32, token.start));
-                }
+                self.origins.extend(
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, &token)| (base_dst + offset as u32, token.start)),
+                );
             }
             Origins::Copied(v) if !v.is_empty() => {
                 let mut orig_idx = v.partition_point(|&(t, _)| (t as usize) < lo);

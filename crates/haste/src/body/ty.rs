@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rustc_lexer::TokenKind;
 
-use super::cursor::Cursor;
+use super::cursor::{Cursor, SmallIds};
 use super::path::Style;
 use super::{Ty, TyId};
 use crate::outline::rules::Frag;
@@ -42,33 +42,37 @@ impl Cursor<'_> {
 
     fn ty_unbounded(&mut self) -> Result<TyId> {
         match self.kind() {
-            TokenKind::OpenParen => return self.paren_ty(),
-            TokenKind::OpenBracket => return self.bracket_ty(),
-            _ => {}
-        }
-        if self.eat("!") {
-            return Ok(self.push_ty(Ty::Never));
-        }
-        if self.punct("&") {
-            return self.ref_ty();
-        }
-        if self.eat("*") {
-            let mutable = self.eat_word("mut");
-            if !mutable {
-                self.eat_word("const");
+            TokenKind::OpenParen => self.paren_ty(),
+            TokenKind::OpenBracket => self.bracket_ty(),
+            TokenKind::Bang => {
+                self.at += 1;
+                Ok(self.push_ty(Ty::Never))
             }
-            let ty = self.ty_no_bounds()?;
-            return Ok(self.push_ty(Ty::Ptr { mutable, ty }));
+            TokenKind::And => self.ref_ty(),
+            TokenKind::Star => {
+                self.at += 1;
+                let mutable = self.eat_word("mut");
+                if !mutable {
+                    self.eat_word("const");
+                }
+                let ty = self.ty_no_bounds()?;
+                Ok(self.push_ty(Ty::Ptr { mutable, ty }))
+            }
+            TokenKind::Question | TokenKind::Lifetime { .. } => {
+                let bounds = self.bounds()?;
+                Ok(self.push_ty(Ty::DynTrait(bounds)))
+            }
+            TokenKind::Ident => self.ident_ty(),
+            _ => self.path_ty(),
         }
-        if self.word() == "_" {
-            self.at += 1;
-            return Ok(self.push_ty(Ty::Infer));
-        }
-        self.word_ty()
     }
 
-    fn word_ty(&mut self) -> Result<TyId> {
-        match self.word() {
+    fn ident_ty(&mut self) -> Result<TyId> {
+        match self.src.text(self.at) {
+            "_" => {
+                self.at += 1;
+                Ok(self.push_ty(Ty::Infer))
+            }
             "impl" => {
                 let at = self.at;
                 self.at += 1;
@@ -85,10 +89,6 @@ impl Cursor<'_> {
                 self.at += 1;
                 self.angle()?;
                 self.ty_no_bounds()
-            }
-            _ if self.punct("?") || matches!(self.kind(), TokenKind::Lifetime { .. }) => {
-                let bounds = self.bounds()?;
-                Ok(self.push_ty(Ty::DynTrait(bounds)))
             }
             _ => self.path_ty(),
         }
@@ -125,7 +125,7 @@ impl Cursor<'_> {
     fn paren_ty(&mut self) -> Result<TyId> {
         let open = self.at;
         let (types, trailing) = self.inside(open, |cursor| {
-            let mut types = Vec::new();
+            let mut types = SmallIds::new();
             let mut trailing = false;
             while !cursor.done() {
                 types.push(cursor.ty()?.0);
@@ -136,10 +136,11 @@ impl Cursor<'_> {
             }
             Ok((types, trailing))
         })?;
-        if types.len() == 1 && !trailing {
-            return Ok(self.push_ty(Ty::Paren(TyId(types[0]))));
+        let slice = types.as_slice();
+        if slice.len() == 1 && !trailing {
+            return Ok(self.push_ty(Ty::Paren(TyId(slice[0]))));
         }
-        let list = self.list(&types);
+        let list = self.list(slice);
         Ok(self.push_ty(Ty::Tuple(list)))
     }
 

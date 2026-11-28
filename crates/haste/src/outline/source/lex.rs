@@ -145,31 +145,36 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn push(&mut self, token: Token, joint: bool) {
+    #[inline]
+    fn push(&mut self, token: Token, joint: bool, len: u32) {
         if joint
             && !self.after_doc
             && let Some(last) = self.tokens.last_mut()
         {
             last.set_joint(true);
         }
-        self.after_doc = doc(token.kind).is_some();
-        if let Some(run) = self.run.filter(|run| !self.continues(run, token.kind)) {
+        let is_doc = doc(token.kind);
+        self.after_doc = is_doc.is_some();
+        if let Some(run) = self
+            .run
+            .filter(|run| !self.continues(run, token.kind, is_doc.is_some()))
+        {
             self.run = None;
             self.settle(run);
         }
         let keep = self.group().keep;
-        match doc(token.kind) {
+        match is_doc {
             Some(inner) if keep => self.expand(token, inner),
             Some(_) => {
                 self.start_run().docs = true;
                 self.tokens.push(token);
             }
             None => {
-                if token.kind == TokenKind::Pound && !keep {
+                if matches!(token.kind, TokenKind::Pound) && !keep {
                     self.start_run();
                 }
                 self.tokens.push(token);
-                self.track(token.kind);
+                self.track(token.kind, len);
             }
         }
     }
@@ -186,14 +191,15 @@ impl<'a> Lexer<'a> {
     }
 
     /// Whether a token of `kind` still belongs to the doc comments and attributes of `run`.
-    fn continues(&self, run: &Run, kind: TokenKind) -> bool {
-        if self.groups.len() > run.depth || doc(kind).is_some() {
+    #[inline]
+    fn continues(&self, run: &Run, kind: TokenKind, is_doc: bool) -> bool {
+        if self.groups.len() > run.depth || is_doc {
             return true;
         }
         let last = self.tokens.last().map(|token| token.kind);
         match kind {
             TokenKind::Pound => true,
-            TokenKind::Bang => last == Some(TokenKind::Pound),
+            TokenKind::Bang => matches!(last, Some(TokenKind::Pound)),
             TokenKind::OpenBracket => matches!(last, Some(TokenKind::Pound | TokenKind::Bang)),
             _ => false,
         }
@@ -247,20 +253,22 @@ impl<'a> Lexer<'a> {
         );
     }
 
-    fn track(&mut self, kind: TokenKind) {
+    #[inline]
+    fn track(&mut self, kind: TokenKind, len: u32) {
         if opens(kind) {
             self.open();
         } else if closes(kind) {
             self.close(kind);
         } else {
             let word = matches!(kind, TokenKind::Ident | TokenKind::RawIdent);
-            let named_macro = kind == TokenKind::Ident
+            let named_macro = len == 5
+                && matches!(kind, TokenKind::Ident)
                 && self
                     .tokens
                     .last()
                     .is_some_and(|last| self.piece(last) == "macro");
             let group = self.group();
-            if kind == TokenKind::Semi || (word && group.after_brace) {
+            if matches!(kind, TokenKind::Semi) || (word && group.after_brace) {
                 group.shown = false;
             }
             group.after_brace = false;
@@ -275,9 +283,9 @@ impl<'a> Lexer<'a> {
                 .checked_sub(back + 1)
                 .map(|at| self.tokens[at].kind)
         };
-        let call = before(1) == Some(TokenKind::Bang)
+        let call = matches!(before(1), Some(TokenKind::Bang))
             || (matches!(before(1), Some(TokenKind::Ident | TokenKind::RawIdent))
-                && before(2) == Some(TokenKind::Bang));
+                && matches!(before(2), Some(TokenKind::Bang)));
         let depth = self.groups.len();
         let at = self.tokens.len() - 1;
         if let Some(run) = self.run.as_mut().filter(|run| run.depth == depth) {
@@ -296,7 +304,7 @@ impl<'a> Lexer<'a> {
         if self.groups.len() > 1 {
             self.groups.pop();
         }
-        self.group().after_brace = kind == TokenKind::CloseBrace;
+        self.group().after_brace = matches!(kind, TokenKind::CloseBrace);
         let (depth, end) = (self.groups.len(), self.tokens.len() - 1);
         if let Some(run) = self.run.filter(|run| run.depth == depth && run.attr < end) {
             let shown = self.reaches_macro(&self.tokens[run.attr + 1..end]);
@@ -308,10 +316,11 @@ impl<'a> Lexer<'a> {
 
     /// Whether the attribute with `attr` inside its brackets hands the item it stands on to a macro: a derive, also under `cfg_attr`, or any path that is not a builtin attribute.
     fn reaches_macro(&self, attr: &[Token]) -> bool {
-        let word = |token: &Token| (token.kind == TokenKind::Ident).then(|| self.piece(token));
+        let word =
+            |token: &Token| matches!(token.kind, TokenKind::Ident).then(|| self.piece(token));
         let call = attr
             .get(1)
-            .is_some_and(|next| next.kind == TokenKind::OpenParen);
+            .is_some_and(|next| matches!(next.kind, TokenKind::OpenParen));
         match attr.first().and_then(word) {
             None => true,
             Some(name @ ("cfg" | "cfg_attr")) if call => {
@@ -342,7 +351,11 @@ pub(super) fn lex(text: &mut String) -> Vec<Token> {
         if is_trivia(token.kind) {
             joint = false;
         } else {
-            lexer.push(Token::new(token.kind, start, token.len, false), joint);
+            lexer.push(
+                Token::new(token.kind, start, token.len, false),
+                joint,
+                token.len,
+            );
             joint = true;
         }
         start += token.len;

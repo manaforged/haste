@@ -84,8 +84,8 @@ impl Scanner<'_> {
     }
 
     fn is_path_sep(&self, at: u32) -> bool {
-        self.src.kind(at) == TokenKind::Colon
-            && self.src.kind(at + 1) == TokenKind::Colon
+        matches!(self.src.kind(at), TokenKind::Colon)
+            && matches!(self.src.kind(at + 1), TokenKind::Colon)
             && self.src.joint(at)
     }
 
@@ -164,7 +164,9 @@ impl Scanner<'_> {
 
     fn vis(&self, at: u32) -> (Vis, u32) {
         match self.word(at) {
-            "pub" if self.src.kind(at + 1) == TokenKind::OpenParen => self.restricted(at + 1),
+            "pub" if matches!(self.src.kind(at + 1), TokenKind::OpenParen) => {
+                self.restricted(at + 1)
+            }
             "pub" => (Vis::Pub, at + 1),
             "crate" if !self.is_path_sep(at + 1) => (Vis::Crate, at + 1),
             _ => (Vis::Private, at),
@@ -192,7 +194,7 @@ impl Scanner<'_> {
                 && !matches!(next, "" | "!");
             let constant = word == "const" && AFTER_CONST.contains(&next);
             let restricted = word == "impl"
-                && self.src.kind(at + 1) == TokenKind::OpenParen
+                && matches!(self.src.kind(at + 1), TokenKind::OpenParen)
                 && is_name(self.src.kind(self.src.pair(at + 1) + 1));
             if restricted {
                 at = self.src.pair(at + 1) + 1;
@@ -245,7 +247,7 @@ impl Scanner<'_> {
                 })
             }
             "static" => self.static_item(at),
-            "macro_rules" if next == TokenKind::Bang => self.macro_rules(at),
+            "macro_rules" if matches!(next, TokenKind::Bang) => self.macro_rules(at),
             "macro" if is_name(next) => self.macro_item(at),
             _ => self.macro_call(at),
         }
@@ -295,8 +297,8 @@ impl Scanner<'_> {
 
     fn trait_item(&self, at: u32) -> Result<Head> {
         let (body, end) = self.to_body(at + 2);
-        let alias =
-            body.is_none() && (at + 2..end).any(|token| self.src.kind(token) == TokenKind::Eq);
+        let alias = body.is_none()
+            && (at + 2..end).any(|token| matches!(self.src.kind(token), TokenKind::Eq));
         let kind = if alias {
             ItemKind::TraitAlias
         } else {
@@ -363,7 +365,7 @@ impl Scanner<'_> {
             );
         }
         let close = self.src.pair(open);
-        let braced = self.src.kind(open) == TokenKind::OpenBrace;
+        let braced = matches!(self.src.kind(open), TokenKind::OpenBrace);
         Ok(if !braced && self.src.kind(close + 1) == TokenKind::Semi {
             close + 2
         } else {
@@ -383,7 +385,7 @@ impl Scanner<'_> {
 
     fn macro_item(&self, at: u32) -> Result<Head> {
         let mut last = at + 2;
-        if self.src.kind(last) == TokenKind::OpenParen
+        if matches!(self.src.kind(last), TokenKind::OpenParen)
             && self.src.kind(self.src.pair(last) + 1) == TokenKind::OpenBrace
         {
             last = self.src.pair(last) + 1;
@@ -398,7 +400,7 @@ impl Scanner<'_> {
 
     fn macro_call(&self, start: u32) -> Result<Head> {
         let mut at = start;
-        if self.src.kind(at) == TokenKind::Dollar && self.word(at + 1) == "crate" {
+        if matches!(self.src.kind(at), TokenKind::Dollar) && self.word(at + 1) == "crate" {
             at += 1;
         }
         if self.is_path_sep(at) {
@@ -534,7 +536,7 @@ pub(crate) fn syntax_error(src: &Source, start: u32, end: u32, msg: &str, label:
 }
 
 pub(crate) fn is_reserved_ident_2024(src: &Source, tok: u32) -> bool {
-    src.kind(tok) == TokenKind::Ident && src.text(tok) == "gen"
+    matches!(src.kind(tok), TokenKind::Ident) && src.text(tok) == "gen"
 }
 
 fn gen_error(src: &Source, tok: u32) -> String {
@@ -559,7 +561,9 @@ fn attr_open_at(src: &Source, at: u32) -> Option<u32> {
     }
     if src.kind(at + 1) == TokenKind::OpenBracket {
         Some(at + 1)
-    } else if src.kind(at + 1) == TokenKind::Bang && src.kind(at + 2) == TokenKind::OpenBracket {
+    } else if matches!(src.kind(at + 1), TokenKind::Bang)
+        && src.kind(at + 2) == TokenKind::OpenBracket
+    {
         Some(at + 2)
     } else {
         None
@@ -568,7 +572,7 @@ fn attr_open_at(src: &Source, at: u32) -> Option<u32> {
 
 fn delimited_after(src: &Source, open: u32) -> u32 {
     let close = src.pair(open);
-    if src.kind(open) != TokenKind::OpenBrace && src.kind(close + 1) == TokenKind::Semi {
+    if !matches!(src.kind(open), TokenKind::OpenBrace) && src.kind(close + 1) == TokenKind::Semi {
         close + 2
     } else {
         close + 1
@@ -576,22 +580,22 @@ fn delimited_after(src: &Source, open: u32) -> u32 {
 }
 
 fn macro_skip_end(src: &Source, at: u32, n: u32) -> Option<(Option<u32>, u32)> {
-    if src.kind(at) == TokenKind::Ident
+    if matches!(src.kind(at), TokenKind::Ident)
         && src.text(at) == "macro_rules"
-        && src.kind(at + 1) == TokenKind::Bang
+        && matches!(src.kind(at + 1), TokenKind::Bang)
         && at + 3 < n
         && opens(src.kind(at + 3))
     {
         return Some((Some(at + 2), delimited_after(src, at + 3)));
     }
-    if src.kind(at) == TokenKind::Ident
+    if matches!(src.kind(at), TokenKind::Ident)
         && src.text(at) == "macro"
         && is_name(src.kind(at + 1))
         && at + 2 < n
     {
         let body = if src.kind(at + 2) == TokenKind::OpenBrace {
             Some(at + 2)
-        } else if src.kind(at + 2) == TokenKind::OpenParen
+        } else if matches!(src.kind(at + 2), TokenKind::OpenParen)
             && src.kind(src.pair(at + 2) + 1) == TokenKind::OpenBrace
         {
             Some(src.pair(at + 2) + 1)
@@ -603,8 +607,8 @@ fn macro_skip_end(src: &Source, at: u32, n: u32) -> Option<(Option<u32>, u32)> {
         }
     }
     if is_name(src.kind(at))
-        && !(src.kind(at) == TokenKind::Ident && NON_MACRO_KW.contains(&src.text(at)))
-        && src.kind(at + 1) == TokenKind::Bang
+        && !(matches!(src.kind(at), TokenKind::Ident) && NON_MACRO_KW.contains(&src.text(at)))
+        && matches!(src.kind(at + 1), TokenKind::Bang)
         && at + 2 < n
         && opens(src.kind(at + 2))
     {
@@ -614,10 +618,10 @@ fn macro_skip_end(src: &Source, at: u32, n: u32) -> Option<(Option<u32>, u32)> {
 }
 
 fn opens_gen_block(src: &Source, at: u32) -> bool {
-    let followed_by_brace = src.kind(at + 1) == TokenKind::OpenBrace
-        || (src.kind(at + 1) == TokenKind::Ident
+    let followed_by_brace = matches!(src.kind(at + 1), TokenKind::OpenBrace)
+        || (matches!(src.kind(at + 1), TokenKind::Ident)
             && src.text(at + 1) == "move"
-            && src.kind(at + 2) == TokenKind::OpenBrace);
+            && matches!(src.kind(at + 2), TokenKind::OpenBrace));
     if !followed_by_brace {
         return false;
     }
@@ -627,7 +631,8 @@ fn opens_gen_block(src: &Source, at: u32) -> bool {
     if matches!(src.kind(prev), TokenKind::Dot | TokenKind::Colon) {
         return false;
     }
-    !(src.kind(prev) == TokenKind::Ident && DISALLOWED_BEFORE_GEN_BLOCK.contains(&src.text(prev)))
+    !(matches!(src.kind(prev), TokenKind::Ident)
+        && DISALLOWED_BEFORE_GEN_BLOCK.contains(&src.text(prev)))
 }
 
 fn check_extern_block_2024(src: &Source, at: u32, errors: &mut Vec<String>) {
@@ -638,7 +643,7 @@ fn check_extern_block_2024(src: &Source, at: u32, errors: &mut Vec<String>) {
     };
     let prev_unsafe = at
         .checked_sub(1)
-        .is_some_and(|p| src.kind(p) == TokenKind::Ident && src.text(p) == "unsafe");
+        .is_some_and(|p| matches!(src.kind(p), TokenKind::Ident) && src.text(p) == "unsafe");
     if !prev_unsafe && src.kind(after) == TokenKind::OpenBrace {
         errors.push(syntax_error(
             src,
@@ -657,7 +662,7 @@ fn update_enum_braces(
     enum_braces: &mut Vec<(u32, bool)>,
 ) {
     let kind = src.kind(at);
-    if kind == TokenKind::Ident
+    if matches!(kind, TokenKind::Ident)
         && src.text(at) == "enum"
         && !at
             .checked_sub(1)
@@ -669,7 +674,7 @@ fn update_enum_braces(
     } else if kind == TokenKind::OpenBrace {
         let prev_eq = at
             .checked_sub(1)
-            .is_some_and(|prev| src.kind(prev) == TokenKind::Eq);
+            .is_some_and(|prev| matches!(src.kind(prev), TokenKind::Eq));
         let is_enum = *pending_enum && !prev_eq;
         if is_enum {
             *pending_enum = false;
@@ -718,7 +723,7 @@ pub(crate) fn check_edition_2024_source(
         }
         update_enum_braces(src, at, &mut pending_enum, &mut enum_braces);
         if !unmarked_only || src.mark(at).is_none() {
-            if src.kind(at) == TokenKind::Ident && src.text(at) == "extern" {
+            if matches!(src.kind(at), TokenKind::Ident) && src.text(at) == "extern" {
                 check_extern_block_2024(src, at, errors);
             }
             if is_reserved_ident_2024(src, at)

@@ -255,8 +255,36 @@ fn base_bits(base: Base) -> u16 {
 }
 
 #[inline]
-fn encode_punct(kind: TokenKind) -> Option<u16> {
-    Some(match kind {
+fn encode_literal(kind: LiteralKind) -> (u16, u16) {
+    match kind {
+        LiteralKind::Int { base, empty_int } => (42, base_bits(base) | (u16::from(empty_int) << 2)),
+        LiteralKind::Float {
+            base,
+            empty_exponent,
+        } => (43, base_bits(base) | (u16::from(empty_exponent) << 2)),
+        LiteralKind::Char { terminated } => (44, u16::from(terminated)),
+        LiteralKind::Byte { terminated } => (45, u16::from(terminated)),
+        LiteralKind::Str { terminated } => (46, u16::from(terminated)),
+        LiteralKind::ByteStr { terminated } => (47, u16::from(terminated)),
+        LiteralKind::CStr { terminated } => (48, u16::from(terminated)),
+        LiteralKind::RawStr { n_hashes } => (49, n_hashes.map_or(256, u16::from)),
+        LiteralKind::RawByteStr { n_hashes } => (50, n_hashes.map_or(256, u16::from)),
+        LiteralKind::RawCStr { n_hashes } => (51, n_hashes.map_or(256, u16::from)),
+    }
+}
+
+#[inline(always)]
+fn encode_token(kind: TokenKind, pair: u32) -> (u16, u32) {
+    let simple = match kind {
+        TokenKind::Whitespace => 0,
+        TokenKind::Ident => 1,
+        TokenKind::InvalidIdent => 2,
+        TokenKind::RawIdent => 3,
+        TokenKind::ForcedKeywordIdent => 4,
+        TokenKind::UnknownPrefix => 5,
+        TokenKind::UnknownPrefixLifetime => 6,
+        TokenKind::RawLifetime => 7,
+        TokenKind::GuardedStrPrefix => 8,
         TokenKind::Semi => 9,
         TokenKind::Comma => 10,
         TokenKind::Dot => 11,
@@ -278,65 +306,6 @@ fn encode_punct(kind: TokenKind) -> Option<u16> {
         TokenKind::Slash => 27,
         TokenKind::Caret => 28,
         TokenKind::Percent => 29,
-        _ => return None,
-    })
-}
-
-#[inline]
-fn encode_literal(kind: LiteralKind) -> (u16, u16) {
-    match kind {
-        LiteralKind::Int { base, empty_int } => (42, base_bits(base) | (u16::from(empty_int) << 2)),
-        LiteralKind::Float {
-            base,
-            empty_exponent,
-        } => (43, base_bits(base) | (u16::from(empty_exponent) << 2)),
-        LiteralKind::Char { terminated } => (44, u16::from(terminated)),
-        LiteralKind::Byte { terminated } => (45, u16::from(terminated)),
-        LiteralKind::Str { terminated } => (46, u16::from(terminated)),
-        LiteralKind::ByteStr { terminated } => (47, u16::from(terminated)),
-        LiteralKind::CStr { terminated } => (48, u16::from(terminated)),
-        LiteralKind::RawStr { n_hashes } => (49, n_hashes.map_or(256, u16::from)),
-        LiteralKind::RawByteStr { n_hashes } => (50, n_hashes.map_or(256, u16::from)),
-        LiteralKind::RawCStr { n_hashes } => (51, n_hashes.map_or(256, u16::from)),
-    }
-}
-
-#[inline]
-fn encode_token(kind: TokenKind, pair: u32) -> Option<(u16, u32)> {
-    if let Some(tag) = encode_punct(kind) {
-        return Some((tag, pair));
-    }
-    let simple = match kind {
-        TokenKind::Whitespace => 0,
-        TokenKind::Ident => 1,
-        TokenKind::InvalidIdent => 2,
-        TokenKind::RawIdent => 3,
-        TokenKind::ForcedKeywordIdent => 4,
-        TokenKind::UnknownPrefix => 5,
-        TokenKind::UnknownPrefixLifetime => 6,
-        TokenKind::RawLifetime => 7,
-        TokenKind::GuardedStrPrefix => 8,
-        TokenKind::Semi
-        | TokenKind::Comma
-        | TokenKind::Dot
-        | TokenKind::At
-        | TokenKind::Pound
-        | TokenKind::Tilde
-        | TokenKind::Question
-        | TokenKind::Colon
-        | TokenKind::Dollar
-        | TokenKind::Eq
-        | TokenKind::Bang
-        | TokenKind::Lt
-        | TokenKind::Gt
-        | TokenKind::Minus
-        | TokenKind::And
-        | TokenKind::Or
-        | TokenKind::Plus
-        | TokenKind::Star
-        | TokenKind::Slash
-        | TokenKind::Caret
-        | TokenKind::Percent => unreachable!(),
         TokenKind::Unknown => 30,
         TokenKind::Eof => 31,
         TokenKind::OpenParen => 32,
@@ -346,16 +315,16 @@ fn encode_token(kind: TokenKind, pair: u32) -> Option<(u16, u32)> {
         TokenKind::OpenBracket => 36,
         TokenKind::CloseBracket => 37,
         TokenKind::LineComment { doc_style } => {
-            return Some((38 | (doc_bits(doc_style) << 6), u32::MAX));
+            return (38 | (doc_bits(doc_style) << 6), u32::MAX);
         }
         TokenKind::BlockComment {
             doc_style,
             terminated,
         } => {
-            return Some((
+            return (
                 39 | ((doc_bits(doc_style) | (u16::from(terminated) << 2)) << 6),
                 u32::MAX,
-            ));
+            );
         }
         TokenKind::Frontmatter {
             has_invalid_preceding_whitespace,
@@ -363,17 +332,17 @@ fn encode_token(kind: TokenKind, pair: u32) -> Option<(u16, u32)> {
         } => {
             let flags =
                 u16::from(has_invalid_preceding_whitespace) | (u16::from(invalid_infostring) << 1);
-            return Some((40 | (flags << 6), u32::MAX));
+            return (40 | (flags << 6), u32::MAX);
         }
         TokenKind::Lifetime { starts_with_number } => {
-            return Some((41 | (u16::from(starts_with_number) << 6), u32::MAX));
+            return (41 | (u16::from(starts_with_number) << 6), u32::MAX);
         }
         TokenKind::Literal { kind, suffix_start } => {
             let (tag, payload) = encode_literal(kind);
-            return Some((tag | (payload << 6), suffix_start));
+            return (tag | (payload << 6), suffix_start);
         }
     };
-    Some((simple, pair))
+    (simple, pair)
 }
 
 fn raw_hashes(payload: u16) -> Result<Option<u8>> {
@@ -444,13 +413,60 @@ fn decode_complex_token(tag: usize, payload: u16, extra: u32) -> Result<TokenKin
     })
 }
 
-#[inline]
-fn write_varint(out: &mut Vec<u8>, mut val: u32) {
-    while val >= 0x80 {
-        out.push((val as u8) | 0x80);
-        val >>= 7;
+struct ChunkBuf<'a> {
+    out: &'a mut Vec<u8>,
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl<'a> ChunkBuf<'a> {
+    #[inline(always)]
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            buf: [0; 512],
+            len: 0,
+        }
     }
-    out.push(val as u8);
+    #[inline(always)]
+    fn ensure(&mut self, need: usize) {
+        if self.len + need > self.buf.len() {
+            self.flush();
+        }
+    }
+    #[inline(never)]
+    fn flush(&mut self) {
+        self.out.extend_from_slice(&self.buf[..self.len]);
+        self.len = 0;
+    }
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+    #[inline(always)]
+    fn u32_le(&mut self, val: u32) {
+        self.buf[self.len..self.len + 4].copy_from_slice(&val.to_le_bytes());
+        self.len += 4;
+    }
+    #[inline(always)]
+    fn varint(&mut self, mut val: u32) {
+        if val < 0x80 {
+            self.push(val as u8);
+            return;
+        }
+        while val >= 0x80 {
+            self.push((val as u8) | 0x80);
+            val >>= 7;
+        }
+        self.push(val as u8);
+    }
+    #[inline(always)]
+    fn finish(self) {
+        if self.len > 0 {
+            self.out.extend_from_slice(&self.buf[..self.len]);
+        }
+    }
 }
 
 #[inline(always)]
@@ -464,30 +480,33 @@ pub(super) fn write_compact_tokens(out: &mut Vec<u8>, tokens: &[Token]) -> Optio
     write_u32(out, 0);
     let body_start = out.len();
     out.reserve(tokens.len() * 3);
+    let mut buf = ChunkBuf::new(out);
     let mut prev_end = 0u32;
     let mut prev_joint = true;
     for (idx, &token) in tokens.iter().enumerate() {
+        buf.ensure(24);
         let (raw_len, pair) = token.raw();
         let joint = token.joint();
         let len = raw_len & !(1u32 << 31);
-        let (code, extra) = encode_token(token.kind, pair)?;
+        let (code, extra) = encode_token(token.kind, pair);
         let tag = (code & 0x3f) as u8;
         let expected_start = prev_end.wrapping_add(u32::from(!prev_joint && idx > 0));
         let non_default_start = token.start != expected_start;
-        out.push(tag | (u8::from(joint) << 6) | (u8::from(non_default_start) << 7));
+        buf.push(tag | (u8::from(joint) << 6) | (u8::from(non_default_start) << 7));
         if tag >= SIMPLE_TOKENS.len() as u8 {
-            write_varint(out, u32::from(code >> 6));
+            buf.varint(u32::from(code >> 6));
             if tag >= 42 {
-                write_varint(out, extra);
+                buf.varint(extra);
             }
         }
         if non_default_start {
-            write_varint(out, token.start);
+            buf.varint(token.start);
         }
-        write_varint(out, len);
+        buf.varint(len);
         prev_end = token.start.wrapping_add(len);
         prev_joint = joint;
     }
+    buf.finish();
     let byte_len = u32::try_from(out.len() - body_start).ok()?;
     out[len_at..len_at + 4].copy_from_slice(&byte_len.to_le_bytes());
     Some(())
@@ -565,9 +584,11 @@ pub(in crate::substrate) fn write_marks(
     write_u32(out, 0);
     let body_start = out.len();
     out.reserve(marks.len() * 3);
+    let mut buf = ChunkBuf::new(out);
     let mut prev_at = 0u32;
     let mut prev_mark: Option<Mark> = None;
     for &(at, mark) in marks {
+        buf.ensure(24);
         let delta = at.wrapping_sub(prev_at);
         let mapped = match mark {
             Mark::Crate(k) => Mark::Crate((*to_local.get(k as usize)?)?),
@@ -579,33 +600,34 @@ pub(in crate::substrate) fn write_marks(
             Mark::Scope { id, parent } => Mark::Scope { id, parent },
         };
         if prev_mark == Some(mapped) {
-            out.push(3);
-            write_varint(out, delta);
+            buf.push(3);
+            buf.varint(delta);
         } else {
             match mapped {
                 Mark::Crate(k) => {
-                    out.push(0);
-                    write_varint(out, delta);
-                    write_varint(out, k);
+                    buf.push(0);
+                    buf.varint(delta);
+                    buf.varint(k);
                 }
                 Mark::Home { krate, file, item } => {
-                    out.push(1);
-                    write_varint(out, delta);
-                    write_varint(out, krate);
-                    write_varint(out, file);
-                    write_varint(out, item);
+                    buf.push(1);
+                    buf.varint(delta);
+                    buf.varint(krate);
+                    buf.varint(file);
+                    buf.varint(item);
                 }
                 Mark::Scope { id, parent } => {
-                    out.push(2);
-                    write_varint(out, delta);
-                    write_varint(out, id);
-                    write_varint(out, parent);
+                    buf.push(2);
+                    buf.varint(delta);
+                    buf.varint(id);
+                    buf.varint(parent);
                 }
             }
             prev_mark = Some(mapped);
         }
         prev_at = at;
     }
+    buf.finish();
     let byte_len = u32::try_from(out.len() - body_start).ok()?;
     out[len_at..len_at + 4].copy_from_slice(&byte_len.to_le_bytes());
     Some(())
@@ -720,10 +742,14 @@ pub(super) fn write_origins(out: &mut Vec<u8>, origins: &Origins) -> Option<()> 
         Origins::Copied(pairs) => {
             out.push(1);
             write_usize(out, pairs.len())?;
+            out.reserve(pairs.len() * 8);
+            let mut buf = ChunkBuf::new(out);
             for &(a, b) in pairs {
-                write_u32(out, a);
-                write_u32(out, b);
+                buf.ensure(8);
+                buf.u32_le(a);
+                buf.u32_le(b);
             }
+            buf.finish();
         }
     }
     Some(())

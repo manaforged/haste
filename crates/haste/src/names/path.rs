@@ -550,7 +550,11 @@ impl<'a> Paths<'a> {
             }
             None => {}
         }
-        let external = self.extern_crate(word).map(item);
+        let external = if local.types.is_none() {
+            self.extern_crate(word).map(item)
+        } else {
+            None
+        };
         let macros_local = local.macros.or_else(|| self.textual(word, at));
         let need_prelude = (local.types.is_none() && external.is_none())
             || local.values.is_none()

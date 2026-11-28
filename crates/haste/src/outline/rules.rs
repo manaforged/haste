@@ -128,7 +128,7 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         while at < to {
             let kind = self.src.kind(at);
-            at = if kind == TokenKind::Dollar && at + 1 < to {
+            at = if matches!(kind, TokenKind::Dollar) && at + 1 < to {
                 self.dollar(at + 1, &mut out)?
             } else if opens(kind) {
                 let close = self.src.pair(at);
@@ -153,7 +153,7 @@ impl<'a> Parser<'a> {
             out.push(Piece::Repeat(inner, sep, op, names.into_boxed_slice()));
             return Ok(after);
         }
-        if kind == TokenKind::OpenBrace && !self.matcher {
+        if matches!(kind, TokenKind::OpenBrace) && !self.matcher {
             out.push(Piece::Meta(self.meta(next)?));
             return Ok(self.src.pair(next) + 1);
         }
@@ -170,7 +170,7 @@ impl<'a> Parser<'a> {
             return Ok(next + 1);
         }
         if self.matcher
-            && self.src.kind(next + 1) == TokenKind::Colon
+            && matches!(self.src.kind(next + 1), TokenKind::Colon)
             && is_name(self.src.kind(next + 2))
         {
             let frag = frag(self.src.text(next + 2))?;
@@ -184,7 +184,7 @@ impl<'a> Parser<'a> {
     fn meta(&mut self, open: u32) -> Result<Meta> {
         let name = open + 1;
         let args = name + 1;
-        let variable = (self.src.kind(args + 1) == TokenKind::Dollar).then_some(args + 2);
+        let variable = (matches!(self.src.kind(args + 1), TokenKind::Dollar)).then_some(args + 2);
         let depth = (matches!(self.src.kind(args + 1), TokenKind::Literal { .. }))
             .then(|| self.src.text(args + 1).parse().unwrap_or(0))
             .unwrap_or(0);
@@ -207,7 +207,7 @@ impl<'a> Parser<'a> {
         let mut parts = Vec::new();
         let mut at = open + 1;
         while at < close {
-            let variable = self.src.kind(at) == TokenKind::Dollar;
+            let variable = matches!(self.src.kind(at), TokenKind::Dollar);
             let token = if variable { at + 1 } else { at };
             parts.push((if variable { self.slot(token) } else { None }, token));
             at = token + 1;
@@ -318,7 +318,10 @@ pub fn parse(src: &Source, open: u32) -> Result<Vec<Rule>> {
     while at < close {
         let arrow = src.pair(at) + 1;
         let body = arrow + 2;
-        if !opens(src.kind(at)) || src.kind(arrow) != TokenKind::Eq || !opens(src.kind(body)) {
+        if !opens(src.kind(at))
+            || !matches!(src.kind(arrow), TokenKind::Eq)
+            || !opens(src.kind(body))
+        {
             bail!(
                 "{}: malformed macro rule at byte {}",
                 src.path.display(),

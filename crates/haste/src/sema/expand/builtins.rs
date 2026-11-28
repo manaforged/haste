@@ -248,7 +248,10 @@ impl Writer {
         (from, to): (u32, u32),
     ) -> Result<Option<String>> {
         let src = run.src;
-        if to > from + 1 && src.kind(from) == TokenKind::OpenParen && src.pair(from) == to - 1 {
+        if to > from + 1
+            && matches!(src.kind(from), TokenKind::OpenParen)
+            && src.pair(from) == to - 1
+        {
             return self.literal(cx, run, (from + 1, to - 1));
         }
         if to == from + 1 {
