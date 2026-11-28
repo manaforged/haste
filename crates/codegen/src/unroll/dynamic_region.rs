@@ -141,7 +141,12 @@ fn analyze(func: &Function, cfg: &Cfg, each: &Loop, global_consts: &[Option<i64>
         {
             return None;
         }
-        if blk != head && !cfg.preds_of(blk).iter().all(|p| each.body[p.index()]) {
+        if blk != head
+            && !cfg
+                .preds_of(blk)
+                .iter()
+                .all(|p| each.body.get(p.index()).copied().unwrap_or(false))
+        {
             return None;
         }
         if blk != latch

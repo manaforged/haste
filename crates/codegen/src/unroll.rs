@@ -1,6 +1,7 @@
 mod chain;
 mod count;
 mod dynamic_region;
+mod early_exit;
 mod memset;
 mod region;
 mod self_loop;
@@ -270,7 +271,7 @@ fn unroll_loop_step(
 ) -> bool {
     let head = each.head;
     if each.latches.len() != 1 {
-        region::unroll(func, cfg, each)
+        region::unroll(func, cfg, each) || (!sad && early_exit::unroll(func, cfg, each))
     } else if each.size == 1 && each.latches[0] == head {
         unroll_single_block(func, cfg, head.index(), global_consts, sad)
     } else if each.size >= 2 && each.latches[0] != head {
@@ -278,6 +279,7 @@ fn unroll_loop_step(
             || chain::unroll_chain(func, cfg, each, global_consts)
             || region::unroll(func, cfg, each)
             || dynamic_region::unroll(func, cfg, each, global_consts)
+            || (!sad && early_exit::unroll(func, cfg, each))
     } else {
         false
     }
