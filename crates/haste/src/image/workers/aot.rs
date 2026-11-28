@@ -37,7 +37,7 @@ fn seed_aot_roots(reached: &Reached, roots: &[usize]) -> (Vec<AtomicBool>, Vec<u
 impl Image {
     pub(in crate::image) fn build_aot_streaming(
         cx: &mut Context<'_>,
-        reached: &Reached,
+        reached: &mut Reached,
         roots: &[usize],
     ) -> Result<(Image, FxHashMap<usize, String>)> {
         let mut image = Self::create(reached, ImageMode::Aot, (0, 0, 0))?;
@@ -92,18 +92,33 @@ impl Image {
                     }
                 }
                 image.apply_records();
-                if deferred.is_empty() || eval_requests.is_empty() {
+                let mut to_mat = image
+                    .aot()
+                    .map(|aot| std::mem::take(&mut lock(aot).need_materialize))
+                    .unwrap_or_default();
+                let materialized = !to_mat.is_empty();
+                if materialized {
+                    to_mat.sort_unstable();
+                    to_mat.dedup();
+                    reached.materialize_memos(cx, &to_mat);
+                    deferred.extend(to_mat);
+                }
+                if deferred.is_empty() || (eval_requests.is_empty() && !materialized) {
                     break;
                 }
-                prime_eval_requests(cx, eval_requests);
+                if !eval_requests.is_empty() {
+                    prime_eval_requests(cx, eval_requests);
+                }
                 if wave + 1 == MAX_PARALLEL_WAVES || deferred.len() < AOT_MIN_PARALLEL {
                     break;
                 }
                 deferred.sort_unstable();
+                deferred.dedup();
                 queue.reseed_buckets(lpt_chunks(bucket_work(reached, &deferred), AOT_MAX_BUCKET));
             }
             if !deferred.is_empty() {
                 deferred.sort_unstable();
+                deferred.dedup();
                 queue.reseed_buckets(lpt_chunks(bucket_work(reached, &deferred), AOT_MAX_BUCKET));
                 let was_parallel = std::mem::replace(&mut cx.in_parallel, false);
                 image.drain_aot_serial(cx, reached, &queue, plan, &mut broken);
@@ -134,17 +149,28 @@ impl Image {
     fn drain_aot_serial(
         &mut self,
         cx: &mut Context<'_>,
-        reached: &Reached,
+        reached: &mut Reached,
         queue: &AotQueue,
         plan: Plan,
         broken: &mut FxHashMap<usize, String>,
     ) {
         loop {
             let mut batch = queue.take_all_pending();
+            let mut to_mat = self
+                .aot()
+                .map(|aot| std::mem::take(&mut lock(aot).need_materialize))
+                .unwrap_or_default();
+            if !to_mat.is_empty() {
+                to_mat.sort_unstable();
+                to_mat.dedup();
+                reached.materialize_memos(cx, &to_mat);
+                batch.extend(to_mat);
+            }
             if batch.is_empty() {
                 break;
             }
             batch.sort_unstable();
+            batch.dedup();
             let mut batch_errors = Vec::new();
             let work = self.prepare_work(cx, reached, &batch, (&mut batch_errors, None));
             for (idx, err) in batch_errors {

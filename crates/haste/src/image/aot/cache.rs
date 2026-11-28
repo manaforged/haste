@@ -5,18 +5,15 @@ mod plan;
 mod relocs;
 mod stamps;
 mod tables;
+mod toolchain;
 mod view;
 
-#[cfg(test)]
-use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use rustc_hash::FxHashMap as HashMap;
-#[cfg(test)]
-use rustc_hash::FxHasher;
 
 use crate::graph::store::home;
 use crate::image::Image;
@@ -24,8 +21,6 @@ use crate::image::aot::{AotCode, AotFn, AotState};
 use crate::image::stencil::DictConfig;
 use crate::lower::stencil::InlineTemplate;
 use crate::lower::{FootprintId, RelocPlan, Slots, SymbolSource};
-#[cfg(test)]
-use crate::names::ItemRef;
 use crate::outline::Outline;
 use crate::sema::Context;
 use crate::sema::reach::Reached;
@@ -34,22 +29,27 @@ use crate::sema::ty::Ty;
 use crate::substrate::{Backing, target_hash};
 use crate::sync::lock;
 
-use codec::{
-    CacheInstanceKey, LoadedHeader, Stamps, decode_code_blob, find_record, hash_entry_128,
-    parse_bundle_header, prune_stale_bundles, read_u32_le, read_u64_le, stable_entry_item_key,
-    stable_substs_hash, touched_stamps_digest, write_bundle,
-};
+#[cfg(test)]
+use crate::names::ItemRef;
+use codec::{CacheInstanceKey, LoadedHeader, decode_code_blob, parse_bundle_header, write_bundle};
+pub(crate) use codec::{find_record, prune_stale_bundles, read_u32_le, read_u64_le};
 use config::AotConfigKey;
 pub(crate) use inline::InlineCacheHit;
 use inline::{InlCache, inline_bundle_path};
 #[cfg(test)]
 use relocs::stable_file_key;
-use relocs::{
-    LocalFileIndex, TransitiveLocalFiles, collect_inlined_local_files_cached, hash_str,
-    relocs_unwind_digest,
+pub(crate) use relocs::{LocalFileIndex, LocalItemRecord, hash_str};
+use relocs::{TransitiveLocalFiles, collect_inlined_local_files_cached, relocs_unwind_digest};
+#[cfg(test)]
+use rustc_hash::FxHasher;
+pub(crate) use stamps::{
+    Stamps, hash_entry_128, stable_entry_item_key, stable_substs_hash, touched_stamps_digest,
 };
 use stamps::{compute_bundle_key, resolve_aot_fn, should_skip_aot_flush};
+#[cfg(test)]
+use std::hash::{Hash as _, Hasher as _};
 use tables::{BundleEncoder, SharedTables, decode_symbol_list, read_code_span};
+use toolchain::ToolchainAotLayer;
 use view::BundleView;
 
 const CACHE_MAGIC: [u8; 8] = *b"HSTAOT03";
@@ -58,7 +58,7 @@ const HEADER_LEN: usize = 112;
 const RECORD_LEN: usize = 24;
 const MAX_BUNDLES: usize = 16;
 
-pub(in crate::image) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     !crate::env_flag("HASTE_NO_AOT_CACHE") && !crate::image::verify_stencil()
 }
 
@@ -106,6 +106,7 @@ pub(crate) struct AotCache {
     transitive_local: OnceLock<TransitiveLocalFiles>,
     view: BundleView,
     decoded_codes: Box<[OnceLock<Option<Arc<AotCode>>>]>,
+    tc: ToolchainAotLayer,
     compiled_inlined: Mutex<HashMap<usize, Vec<(u32, u32)>>>,
     hit_inlined: Mutex<HashMap<usize, Vec<(u64, u64)>>>,
     inl: InlCache,
@@ -126,7 +127,12 @@ impl AotCache {
         let started = Instant::now();
         let target = crate::host_target().direct_calls(true);
         let t_hash = target_hash(&target);
-        let tc_key = cx.store().substrate().map_or(0, |s| s.toolchain_hash());
+        let tc_key = cx
+            .store()
+            .substrate()
+            .map(|s| s.toolchain_hash())
+            .or_else(|| cx.store().warm_state().toolchain_key())
+            .unwrap_or(0);
         let stamps = Stamps::compute(cx.outline, tc_key, t_hash);
         let unwind_enabled = crate::sema::reach::unwind_enabled(cx, reached);
         let config = AotConfigKey::compute(
@@ -142,6 +148,7 @@ impl AotCache {
         let decoded_codes = (0..view.header.codes_count)
             .map(|_| OnceLock::new())
             .collect();
+        let tc = ToolchainAotLayer::open(tc_key, config);
         let inl = InlCache::open(inline_bundle_path(&path), config);
         let stats = CacheStats::default();
         stats
@@ -156,6 +163,7 @@ impl AotCache {
             transitive_local: OnceLock::new(),
             view,
             decoded_codes,
+            tc,
             compiled_inlined: Mutex::default(),
             hit_inlined: Mutex::default(),
             inl,
@@ -165,7 +173,7 @@ impl AotCache {
     }
 
     pub(in crate::image) fn has_loaded_bundle(&self) -> bool {
-        self.view.has_backing()
+        self.view.has_backing() || self.tc.has_backing()
     }
 
     pub(in crate::image) fn mark_miss(&self) {
@@ -428,7 +436,11 @@ impl AotCache {
         reached: &Reached,
         inlined_batch: &mut Vec<(usize, Vec<(u64, u64)>)>,
     ) -> Option<(AotFn, u32)> {
-        let backing = self.view.backing.as_ref()?;
+        let Some(backing) = self.view.backing.as_ref() else {
+            return self
+                .tc
+                .lookup(key, image, cx, reached, &self.file_index, &self.stamps);
+        };
         let data = backing.as_slice();
         let Some(idx) = find_record(
             data,
@@ -436,6 +448,17 @@ impl AotCache {
             self.view.header.records_count,
             (key.key_hi, key.key_lo),
         ) else {
+            if self.tc.has_backing()
+                && reached
+                    .list
+                    .get(index)
+                    .is_some_and(|((item, _), _)| cx.outline.is_sysroot(item.krate))
+                && let Some(hit) =
+                    self.tc
+                        .lookup(key, image, cx, reached, &self.file_index, &self.stamps)
+            {
+                return Some(hit);
+            }
             self.stats.lookup_none.fetch_add(1, Ordering::Relaxed);
             self.stats.lookup_find_miss.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -623,17 +646,23 @@ impl AotCache {
                 };
                 let inlined = self.inlined_pairs_for(cx.outline, idx, leader);
                 let unwind_digest = relocs_unwind_digest(cx, reached, relocs);
-                entries.push((key, is_dict, code, relocs, inlined, unwind_digest));
+                entries.push((idx, key, is_dict, code, relocs, inlined, unwind_digest));
             }
             let mut enc = BundleEncoder::new(cx.outline, &cx.types, reached, state, &self.stamps);
-            for (key, is_dict, code, relocs, inlined, unwind_digest) in entries {
+            for (_, key, is_dict, code, relocs, inlined, unwind_digest) in &entries {
                 if enc
-                    .add_instance(&key, is_dict, code, relocs, &inlined, unwind_digest)
+                    .add_instance(key, *is_dict, code, relocs, inlined, *unwind_digest)
                     .is_some()
                 {
                     flushed_records += 1;
                 }
             }
+            let tc_refs: Vec<_> = entries
+                .iter()
+                .map(|(i, k, d, c, r, inl, u)| (*i, k, *d, *c, *r, inl.as_slice(), *u))
+                .collect();
+            self.tc
+                .flush_pure_sysroot(self.config, state, cx, reached, &self.stamps, &tc_refs);
             if let Some(sections) = enc.finish()
                 && write_bundle(
                     &self.path,
