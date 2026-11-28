@@ -227,7 +227,7 @@ fn prepare_fn(
         }
         Some(AotFn::Dict { body, relocs }) => {
             1u8.hash(&mut h);
-            (Arc::as_ptr(body) as usize).hash(&mut h);
+            body.bytes().hash(&mut h);
             relocs.len().hash(&mut h);
             for sym in relocs {
                 let target = sym_static_target(

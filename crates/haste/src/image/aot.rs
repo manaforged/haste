@@ -29,7 +29,7 @@ use reach::{FnEdge, for_each_fn_edge};
 
 use super::Image;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct AotCode {
     bytes: Vec<u8>,
     sites: Vec<Site>,
@@ -152,6 +152,7 @@ pub(crate) struct AotState {
     pub(super) promoted_seen: HashMap<(usize, u32), usize>,
     pub(super) foreign_fns: HashMap<usize, HostSymbol>,
     pub(super) functions: Vec<Option<AotFn>>,
+    dict_bodies: HashMap<u64, Vec<Arc<AotCode>>>,
     pub(super) stencils: HashMap<(ItemRef, FootprintId), CachedAotTemplate>,
     pub(super) frontier: Option<Arc<AotQueue>>,
     frontier_vtables: Vec<bool>,
@@ -172,6 +173,7 @@ impl AotState {
             promoted_seen: HashMap::default(),
             foreign_fns: HashMap::default(),
             functions: vec![None; len],
+            dict_bodies: HashMap::default(),
             stencils: HashMap::default(),
             frontier: None,
             frontier_vtables: Vec::new(),
@@ -208,6 +210,39 @@ impl AotState {
         let id = self.alloc_rodata(bytes, relocs);
         self.rodata_buckets.entry(hash).or_default().push(id);
         id
+    }
+
+    pub(super) fn intern_dict_body(&mut self, body: Arc<AotCode>) -> Arc<AotCode> {
+        let hash = hash_key(&(
+            body.bytes(),
+            body.saved_regs(),
+            body.relocs().len(),
+            body.sites().len(),
+            body.loops().len(),
+            body.unwind_drops().len(),
+        ));
+        if let Some(bucket) = self.dict_bodies.get(&hash) {
+            for existing in bucket {
+                if **existing == *body {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        self.dict_bodies
+            .entry(hash)
+            .or_default()
+            .push(Arc::clone(&body));
+        body
+    }
+
+    pub(super) fn canonicalize_fn(&mut self, entry: AotFn) -> AotFn {
+        match entry {
+            AotFn::Dict { body, relocs } => AotFn::Dict {
+                body: self.intern_dict_body(body),
+                relocs,
+            },
+            other => other,
+        }
     }
 
     pub(super) fn intern_vtable(&mut self, entries: &[VtableEntry]) -> VtableId {
@@ -343,16 +378,17 @@ impl Image {
     pub(super) fn record_aot(&self, index: usize, entry: AotFn, followers: &[usize]) {
         if let Some(aot) = self.aot() {
             let mut state = lock(aot);
+            let entry = state.canonicalize_fn(entry);
             state.ensure_len(index + 1);
             let frontier = state.frontier.clone();
             let discovered = frontier
                 .as_ref()
                 .map(|q| state.collect_new_targets(&entry, q));
-            state.functions[index] = Some(entry);
             for &follower in followers {
                 state.ensure_len(follower + 1);
-                state.functions[follower] = Some(AotFn::Alias(index));
+                state.functions[follower] = Some(entry.clone());
             }
+            state.functions[index] = Some(entry);
             drop(state);
             if let (Some(q), Some(items)) = (frontier, discovered)
                 && !items.is_empty()
@@ -377,6 +413,7 @@ impl Image {
         let frontier = state.frontier.clone();
         let mut discovered = Vec::new();
         for (index, entry) in hits {
+            let entry = state.canonicalize_fn(entry);
             if let Some(q) = frontier.as_ref() {
                 discovered.extend(state.collect_new_targets(&entry, q));
             }
@@ -555,5 +592,21 @@ impl Image {
         for (idx, relocs) in pairs {
             cache.record_compiled_inlined(cx, reached, plan, idx, &relocs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intern_dict_body_deduplicates_distinct_arcs() {
+        let mut state = AotState::new(2).into_inner().expect("lock");
+        let a = AotCode::for_test(vec![0xC3], Vec::new());
+        let b = AotCode::for_test(vec![0xC3], Vec::new());
+        assert!(!Arc::ptr_eq(&a, &b));
+        let ca = state.intern_dict_body(a);
+        let cb = state.intern_dict_body(b);
+        assert!(Arc::ptr_eq(&ca, &cb));
     }
 }

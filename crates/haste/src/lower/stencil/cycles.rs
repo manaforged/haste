@@ -273,3 +273,21 @@ fn own_glue(cx: &Context<'_>, reached: &Reached, (u, v): (usize, usize)) -> bool
     let own = |index: usize| cx.types.substs(reached.list[index].0.1).first().copied();
     closure && glue && own(u).is_some() && own(u) == own(v)
 }
+
+pub(super) fn cyclic_ge(
+    cx: &mut Context<'_>,
+    reached: &Reached,
+    host: usize,
+    index: usize,
+) -> bool {
+    let (h_item, h_substs) = reached.list[host].0;
+    let (i_item, i_substs) = reached.list[index].0;
+    match h_item.cmp(&i_item) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            h_substs == i_substs
+                || cx.symbol_text((h_item, h_substs)) >= cx.symbol_text((i_item, i_substs))
+        }
+    }
+}

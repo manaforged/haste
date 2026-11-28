@@ -10,20 +10,15 @@ use crate::sema::reach::Reached;
 use super::super::plan::eval_footprint_with_cycle;
 use super::super::reloc::{RelocPlan, eval_relocs};
 use super::super::{Inline, Slots};
-use super::emit::{run_with_cycle, sym_may_unwind};
+use super::emit::{Miss, run_with_cycle, simplify_inline};
 use super::inflight::TemplateClaim;
 use super::persist;
 use super::{
     Bodies, FootprintId, Form, InlineMeta, InlineTemplate, InlinedCallee, LowerMode, Quiet,
-    RelocVec, SymbolSource, Tally, TemplateKey, simplify_tallied, tally,
+    RelocVec, Tally, TemplateKey, tally,
 };
 
 const MAX_INLINE_HEIGHT: u8 = 12;
-
-enum Miss {
-    Shape,
-    Over,
-}
 
 type Lowered = (
     std::result::Result<(Arc<Function>, bool), Miss>,
@@ -111,7 +106,11 @@ fn limit_flags(
     limit: usize,
 ) -> Option<(usize, Option<usize>, bool, bool)> {
     let cap = if !reached.is_sole_called(index) && bodies.is_cyclic(cx, reached, index) {
-        let host = inline.stack.last().copied().filter(|&host| host >= index);
+        let host = inline
+            .stack
+            .last()
+            .copied()
+            .filter(|&host| super::cycles::cyclic_ge(cx, reached, host, index));
         if host.is_some_and(|host| bodies.is_cyclic(cx, reached, host)) {
             return None;
         }
@@ -140,12 +139,9 @@ fn cached_inline(
         let meta = callee.as_deref().map(InlinedCallee::meta);
         (callee, meta, cycle)
     };
-    let ok_cal = |callee: &Option<Arc<InlinedCallee>>| {
-        if callee.is_some() {
-            pos_valid
-        } else {
-            neg_valid
-        }
+    let ok_cal = |callee: &Option<Arc<InlinedCallee>>| match callee {
+        Some(c) => pos_valid && c.form != Form::Compact,
+        None => neg_valid,
     };
     if let Some(callee) = bodies.inlined.get(&(index, limit)) {
         return Some(whole(callee, usize::MAX));
@@ -302,7 +298,7 @@ pub(in crate::lower) fn resolve_inline(
         return finish_inline(cx, (reached, slots), inline, (index, callee, cycle));
     }
     let item = reached.list[index].0.0;
-    let (tmpl, cycle, depth, quiet) =
+    let (tmpl, mut cycle, depth, quiet) =
         run_inline_probe(cx, (reached, slots), inline, index, (limit, false, compact))?;
     if inline.aborted {
         return Ok((None, usize::MAX));
@@ -312,15 +308,34 @@ pub(in crate::lower) fn resolve_inline(
             Some(build_inlined(item, footprint, &t, relocs))
         }
         Some((footprint, Found::Body(t, None))) => {
-            let evaluated =
-                quiet.lowered(slots, eval_relocs(cx, reached, slots, &t.reloc_plan, index))?;
-            evaluated.map(|relocs| build_inlined(item, footprint, &t, relocs))
+            match quiet.lowered(slots, eval_relocs(cx, reached, slots, &t.reloc_plan, index))? {
+                Some(relocs) => Some(build_inlined(item, footprint, &t, relocs)),
+                None if !quiet.holds(cx, slots) => None,
+                None => {
+                    if !compact && let Some(Some(cal)) = bodies.inlined.get(&(index, limit)) {
+                        Some(cal)
+                    } else {
+                        let (cal, direct_cycle) = lower_inlined_direct(
+                            cx,
+                            (reached, slots),
+                            inline,
+                            index,
+                            (item, footprint, limit, compact, &quiet),
+                        )?;
+                        cycle = cycle.min(direct_cycle);
+                        cal
+                    }
+                }
+            }
         }
         Some((_, Found::Shape(..))) => {
             unreachable!("a body probe never answers from recorded metadata")
         }
         None => None,
     };
+    if inline.aborted {
+        return Ok((None, usize::MAX));
+    }
     if !compact {
         if cycle > depth && quiet.holds(cx, slots) {
             if let Some(cal) = result {
@@ -341,6 +356,48 @@ pub(in crate::lower) fn resolve_inline(
         );
     }
     finish_inline(cx, (reached, slots), inline, (index, result, cycle))
+}
+
+fn lower_inlined_direct(
+    cx: &mut Context<'_>,
+    (reached, slots): (&Reached, &dyn Slots),
+    inline: &mut Inline,
+    index: usize,
+    (item, footprint, limit, compact, quiet): (ItemRef, FootprintId, usize, bool, &Quiet),
+) -> Result<(Option<Arc<InlinedCallee>>, usize)> {
+    let depth = inline.stack.len();
+    inline.stack.push(index);
+    let saved = std::mem::take(&mut inline.host);
+    inline.host.compact = compact;
+    inline.host.sole = super::super::budget::stable_sole(cx, reached, index);
+    let saved_h = std::mem::replace(&mut inline.max_callee_height, 0);
+    let saved_sz = std::mem::replace(&mut inline.max_callee_size, 0);
+    let lowered = lower_with_compact(cx, (reached, slots), inline, index, (limit, compact, quiet));
+    let form = if inline.host.compact {
+        Form::Compact
+    } else {
+        inline
+            .host
+            .seen
+            .max(super::super::budget::own_form(cx, reached, index))
+    };
+    let (ir_h, ir_sz) = (inline.max_callee_height, inline.max_callee_size);
+    inline.max_callee_height = saved_h;
+    inline.max_callee_size = saved_sz;
+    inline.host = saved;
+    inline.pop(depth);
+    let (lowered, _) = lowered?;
+    if inline.aborted {
+        return Ok((None, usize::MAX));
+    }
+    let Some((fit, relocs, reloc_plan, ir_cycle)) = lowered else {
+        return Ok((None, usize::MAX));
+    };
+    let tmpl = pack_template(fit, reloc_plan, form, (ir_h, ir_sz as usize));
+    Ok((
+        tmpl.map(|t| build_inlined(item, footprint, &t, relocs)),
+        ir_cycle,
+    ))
 }
 
 fn ensure_inline_template(
@@ -735,47 +792,4 @@ fn lower_template(
             };
             (res, relocs, plan, cycle)
         }))
-}
-
-fn simplify_inline(
-    cx: &mut Context<'_>,
-    reached: &Reached,
-    mut func: Function,
-    relocs: &[SymbolSource],
-    (limit, simplified, elide): (usize, bool, bool),
-) -> std::result::Result<(Arc<Function>, bool), Miss> {
-    let quick = crate::profile() != crate::outline::tree::Profile::Release;
-    let pre_cap = if quick {
-        limit.saturating_mul(6).max(256)
-    } else {
-        limit.saturating_mul(6).max(1600)
-    };
-    if func.size() > pre_cap {
-        return Err(Miss::Shape);
-    }
-    if func.is_coroutine() {
-        haste_codegen::split_coroutine(&mut func);
-    }
-    if !simplified {
-        simplify_tallied(&mut func, Tally::Built);
-    }
-    if !func.unwind_drops().is_empty() {
-        let elided = elide
-            && (!quick || func.inline_size() <= limit.saturating_mul(2))
-            && func.elide_dead_unwind_drops(|sym| {
-                sym_may_unwind(cx, reached, relocs.get(sym as usize))
-            });
-        func.zero_init_unwind_flags();
-        if elided {
-            simplify_tallied(&mut func, Tally::Built);
-        }
-    }
-    if !func.can_inline() {
-        return Err(Miss::Shape);
-    }
-    if func.inline_size() > limit {
-        return Err(Miss::Over);
-    }
-    let returns = func.has_return();
-    Ok((Arc::new(func), returns))
 }

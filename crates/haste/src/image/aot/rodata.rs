@@ -114,7 +114,11 @@ fn place_plain_rodata<'a>(
         .copied()
         .filter(|&id| state.rodata.get(id).is_some_and(|(_, r)| r.is_empty()))
         .collect();
-    plain.sort_unstable_by_key(|&id| (Reverse(state.rodata[id].0.len()), id));
+    plain.sort_unstable_by(|&a, &b| {
+        let ba = state.rodata[a].0.as_slice();
+        let bb = state.rodata[b].0.as_slice();
+        bb.len().cmp(&ba.len()).then_with(|| ba.cmp(bb))
+    });
 
     let mut exact: HashMap<&'a [u8], u32> = HashMap::default();
     let mut ngrams: HashMap<[u8; 4], Vec<u32>> = HashMap::default();

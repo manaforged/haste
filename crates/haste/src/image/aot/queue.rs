@@ -58,7 +58,6 @@ pub(in crate::image) struct AotQueue {
     claimed: Vec<AtomicBool>,
     warmed: Vec<AtomicBool>,
     items: Box<[ItemRef]>,
-    max_bucket: usize,
     state: Mutex<QueueState>,
     wake: Condvar,
 }
@@ -75,7 +74,6 @@ impl AotQueue {
     pub(in crate::image) fn new(
         claimed: Vec<AtomicBool>,
         items: Box<[ItemRef]>,
-        max_bucket: usize,
         initial_buckets: Vec<Vec<usize>>,
     ) -> Arc<Self> {
         let warmed = (0..claimed.len()).map(|_| AtomicBool::new(false)).collect();
@@ -83,7 +81,6 @@ impl AotQueue {
             claimed,
             warmed,
             items,
-            max_bucket,
             state: Mutex::new(QueueState {
                 buckets: initial_buckets.into(),
                 loose: Vec::new(),
@@ -104,7 +101,7 @@ impl AotQueue {
 
     pub(in crate::image) fn want_warm(&self) -> bool {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.buckets.is_empty() && s.loose.is_empty() && s.warm.len() < 64
+        s.buckets.is_empty() && s.warm.len() < 64
     }
 
     pub(in crate::image) fn push_warm(&self, items: Vec<usize>) {
@@ -143,19 +140,19 @@ impl AotQueue {
                 state.active += 1;
                 return Some(AotWork::Compile(bucket, TaskGuard(self)));
             }
-            if !state.loose.is_empty() {
-                let loose = std::mem::take(&mut state.loose);
-                let buckets = lpt_chunks(
-                    bucket_by_item(&loose, |idx| self.items[idx]),
-                    self.max_bucket,
-                );
-                state.buckets.extend(buckets);
-                if state.buckets.len() > 1 {
-                    self.wake.notify_all();
-                }
-                continue;
-            }
             if state.active == 0 {
+                if !state.loose.is_empty() {
+                    let mut loose = std::mem::take(&mut state.loose);
+                    loose.sort_unstable();
+                    loose.dedup();
+                    let mut buckets = bucket_by_item(&loose, |idx| self.items[idx]);
+                    buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+                    state.buckets.extend(buckets);
+                    if state.buckets.len() > 1 {
+                        self.wake.notify_all();
+                    }
+                    continue;
+                }
                 self.wake.notify_all();
                 return None;
             }
@@ -179,7 +176,7 @@ impl AotQueue {
     fn finish_task(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active = state.active.saturating_sub(1);
-        if state.active == 0 && state.buckets.is_empty() && state.loose.is_empty() {
+        if state.active == 0 && state.buckets.is_empty() {
             self.wake.notify_all();
         }
     }
@@ -223,4 +220,43 @@ pub(in crate::image) fn collect_warm_callees(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u32) -> ItemRef {
+        ItemRef {
+            krate: 0,
+            file: 0,
+            item: id,
+        }
+    }
+
+    #[test]
+    fn wave_barrier_drains_loose_deterministically() {
+        let items: Box<[ItemRef]> = vec![item(0), item(1), item(1), item(2), item(1)].into();
+        let make = |pushes: &[&[usize]]| {
+            let claimed = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
+            let q = AotQueue::new(claimed, items.clone(), vec![vec![0]]);
+            let Some(AotWork::Compile(first, guard)) = q.pop() else {
+                panic!("expected initial bucket");
+            };
+            assert_eq!(first, vec![0]);
+            for &batch in pushes {
+                q.push_loose(batch.to_vec());
+            }
+            drop(guard);
+            let mut waves = Vec::new();
+            while let Some(AotWork::Compile(b, _g)) = q.pop() {
+                waves.push(b);
+            }
+            waves
+        };
+        let a = make(&[&[4, 2], &[3, 1]]);
+        let b = make(&[&[3], &[1, 4, 2]]);
+        assert_eq!(a, b);
+        assert_eq!(a, vec![vec![1, 2, 4], vec![3]]);
+    }
 }

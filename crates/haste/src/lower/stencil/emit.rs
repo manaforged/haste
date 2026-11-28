@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use super::{Tally, simplify_tallied};
+
 use anyhow::Result;
 use haste_codegen::{AbiParam, ArgumentPurpose, Function, FunctionBuilder, Type, Value};
 
@@ -216,4 +218,52 @@ impl Lower<'_, '_> {
             }
         }
     }
+}
+
+pub(super) enum Miss {
+    Shape,
+    Over,
+}
+
+pub(super) fn simplify_inline(
+    cx: &mut Context<'_>,
+    reached: &Reached,
+    mut func: Function,
+    relocs: &[SymbolSource],
+    (limit, simplified, elide): (usize, bool, bool),
+) -> std::result::Result<(Arc<Function>, bool), Miss> {
+    let quick = crate::profile() != crate::outline::tree::Profile::Release;
+    let pre_cap = if quick {
+        limit.saturating_mul(6).max(256)
+    } else {
+        limit.saturating_mul(6).max(1600)
+    };
+    if func.size() > pre_cap {
+        return Err(Miss::Shape);
+    }
+    if func.is_coroutine() {
+        haste_codegen::split_coroutine(&mut func);
+    }
+    if !simplified {
+        simplify_tallied(&mut func, Tally::Built);
+    }
+    if !func.unwind_drops().is_empty() {
+        let elided = elide
+            && (!quick || func.inline_size() <= limit.saturating_mul(2))
+            && func.elide_dead_unwind_drops(|sym| {
+                sym_may_unwind(cx, reached, relocs.get(sym as usize))
+            });
+        func.zero_init_unwind_flags();
+        if elided {
+            simplify_tallied(&mut func, Tally::Built);
+        }
+    }
+    if !func.can_inline() {
+        return Err(Miss::Shape);
+    }
+    if func.inline_size() > limit {
+        return Err(Miss::Over);
+    }
+    let returns = func.has_return();
+    Ok((Arc::new(func), returns))
 }
