@@ -240,11 +240,68 @@ pub(super) fn emit_rodata(
     Ok((rodata_offs, fn_relocs))
 }
 
+fn push_signed_off(buf: &mut Vec<u8>, off: i32) -> (bool, bool) {
+    if let Ok(v) = i8::try_from(off) {
+        buf.push(v as u8);
+        (true, false)
+    } else if let Ok(v) = i16::try_from(off) {
+        buf.extend_from_slice(&v.to_le_bytes());
+        (false, false)
+    } else {
+        buf.extend_from_slice(&off.to_le_bytes());
+        (false, true)
+    }
+}
+
+fn encode_drop_list(drops: &[(i32, i32, u32)], fn_index: &HashMap<u32, u32>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + drops.len() * 6);
+    if drops.len() < 254 {
+        out.push(drops.len() as u8);
+    } else if let Ok(v) = u16::try_from(drops.len()) {
+        out.push(254);
+        out.extend_from_slice(&v.to_le_bytes());
+    } else {
+        out.push(255);
+        out.extend_from_slice(&(drops.len() as u32).to_le_bytes());
+    }
+    for &(local_off, flag_off, drop_word) in drops.iter().rev() {
+        let arg = (drop_word & 3) as u8;
+        let fn_off = drop_word & !3;
+        let idx = fn_index[&fn_off];
+        let tag_pos = out.len();
+        out.push(arg);
+        let (f_i8, f_i32) = push_signed_off(&mut out, flag_off);
+        let (l_i8, l_i32) = push_signed_off(&mut out, local_off);
+        let mut tag = arg;
+        if l_i32 {
+            tag |= 4;
+        } else if l_i8 {
+            tag |= 32;
+        }
+        if f_i32 {
+            tag |= 8;
+        } else if f_i8 {
+            tag |= 64;
+        }
+        if idx < 256 {
+            out.push(idx as u8);
+        } else if idx < 65536 {
+            tag |= 16;
+            out.extend_from_slice(&(idx as u16).to_le_bytes());
+        } else {
+            tag |= 128;
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+        out[tag_pos] = tag;
+    }
+    out
+}
+
 pub(super) fn emit_unwind_table(
     state: &AotState,
     live: &AotReach,
     (roots, canon): (&[usize], &[usize]),
-    (fn_offs, dict_bodies): (&[Option<u32>], &HashMap<usize, u32>),
+    (fn_offs, fn_lens, dict_bodies): (&[Option<u32>], &[u32], &HashMap<usize, u32>),
     exe: &mut Executable,
 ) {
     let mut seen: HashSet<usize> = HashSet::default();
@@ -252,6 +309,7 @@ pub(super) fn emit_unwind_table(
     let mut fns: Vec<(u32, u32, u32, Vec<(i32, i32, u32)>)> = Vec::new();
     let mut sites: Vec<(u32, u32, u32)> = Vec::new();
     let push_fn = |base_off: u32,
+                   code_len: u32,
                    code: &AotCode,
                    drops: Vec<(i32, i32, u32)>,
                    sites: &mut Vec<(u32, u32, u32)>,
@@ -260,12 +318,7 @@ pub(super) fn emit_unwind_table(
             sites.push((base_off + s.ret, base_off + s.handler, s.frame_offset));
         }
         if !drops.is_empty() || code.saved_regs() != 0 {
-            fns.push((
-                base_off,
-                base_off + code.bytes().len() as u32,
-                code.saved_regs(),
-                drops,
-            ));
+            fns.push((base_off, base_off + code_len, code.saved_regs(), drops));
         }
     };
     for &idx in &live.order {
@@ -289,14 +342,26 @@ pub(super) fn emit_unwind_table(
                         drops.push((d.local_off, d.flag_off, drop_off | arg));
                     }
                 }
-                push_fn(fn_start, code, drops, &mut sites, &mut fns);
+                let len = fn_lens
+                    .get(leader)
+                    .copied()
+                    .filter(|&l| l != 0)
+                    .unwrap_or(code.bytes().len() as u32);
+                push_fn(fn_start, len, code, drops, &mut sites, &mut fns);
             }
             Some(AotFn::Dict { body, .. }) => {
                 let ptr = Arc::as_ptr(body) as usize;
                 if seen_dict.insert(ptr)
                     && let Some(&body_off) = dict_bodies.get(&ptr)
                 {
-                    push_fn(body_off, body, Vec::new(), &mut sites, &mut fns);
+                    push_fn(
+                        body_off,
+                        body.bytes().len() as u32,
+                        body,
+                        Vec::new(),
+                        &mut sites,
+                        &mut fns,
+                    );
                 }
             }
             _ => {}
@@ -308,38 +373,58 @@ pub(super) fn emit_unwind_table(
     fns.sort_unstable_by_key(|&(start, _, _, _)| start);
     sites.sort_unstable_by_key(|&(ret, _, _)| ret);
 
-    let mut drop_pool: Vec<(i32, i32, u32)> = Vec::new();
-    let mut drop_seen: HashMap<Vec<(i32, i32, u32)>, u32> = HashMap::default();
-    let mut fn_recs: Vec<[u32; 5]> = Vec::with_capacity(fns.len());
+    let mut fn_freq: HashMap<u32, u32> = HashMap::default();
+    for (_, _, _, drops) in &fns {
+        for &(_, _, drop_word) in drops {
+            *fn_freq.entry(drop_word & !3).or_default() += 1;
+        }
+    }
+    let mut drop_fns: Vec<(u32, u32)> = fn_freq.into_iter().collect();
+    drop_fns.sort_unstable_by_key(|&(off, freq)| (Reverse(freq), off));
+    let fn_index: HashMap<u32, u32> = drop_fns
+        .iter()
+        .enumerate()
+        .map(|(i, &(off, _))| (off, i as u32))
+        .collect();
+
+    let mut drop_stream: Vec<u8> = vec![0];
+    let mut drop_seen: HashMap<Vec<u8>, u32> = HashMap::default();
+    let mut fn_recs: Vec<[u32; 4]> = Vec::with_capacity(fns.len());
     for (start, end, saved_regs, drops) in fns {
-        let count = drops.len() as u32;
-        let cursor = if count == 0 {
+        let drop_off = if drops.is_empty() {
             0
-        } else if let Some(&existing) = drop_seen.get(&drops) {
-            existing
         } else {
-            let at = drop_pool.len() as u32;
-            drop_pool.extend_from_slice(&drops);
-            drop_seen.insert(drops, at);
-            at
+            let encoded = encode_drop_list(&drops, &fn_index);
+            if let Some(&existing) = drop_seen.get(&encoded) {
+                existing
+            } else {
+                let at = drop_stream.len() as u32;
+                drop_stream.extend_from_slice(&encoded);
+                drop_seen.insert(encoded, at);
+                at
+            }
         };
-        fn_recs.push([start, end, cursor, count, saved_regs]);
+        fn_recs.push([start, end, saved_regs, drop_off]);
+    }
+    while drop_stream.len() % 4 != 0 {
+        drop_stream.push(0);
     }
 
-    let sites_off = 24 + fn_recs.len() * UNWIND_FN_REC_BYTES + drop_pool.len() * UNWIND_REC12_BYTES;
+    let drop_fns_off = 32 + fn_recs.len() * UNWIND_FN_REC_BYTES + drop_stream.len();
+    let sites_off = drop_fns_off + drop_fns.len() * 4;
     let mut buf = Vec::with_capacity(sites_off + sites.len() * UNWIND_REC12_BYTES);
     buf.extend_from_slice(&(fn_recs.len() as u64).to_le_bytes());
     buf.extend_from_slice(&(sites.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(drop_fns_off as u64).to_le_bytes());
     buf.extend_from_slice(&(sites_off as u64).to_le_bytes());
     for rec in fn_recs {
         for word in rec {
             buf.extend_from_slice(&word.to_le_bytes());
         }
     }
-    for (local_off, flag_off, drop_word) in drop_pool {
-        for word in [local_off as u32, flag_off as u32, drop_word] {
-            buf.extend_from_slice(&word.to_le_bytes());
-        }
+    buf.extend_from_slice(&drop_stream);
+    for (off, _) in drop_fns {
+        buf.extend_from_slice(&off.to_le_bytes());
     }
     for (ret, handler, frame_offset) in sites {
         for word in [ret, handler, frame_offset] {
@@ -347,4 +432,71 @@ pub(super) fn emit_unwind_table(
         }
     }
     exe.unwind_table_off = Some(exe.rodata(&buf, 8));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_drop_list_handles_small_u16_and_u32_counts() {
+        let mut fn_index = HashMap::default();
+        fn_index.insert(0x100u32, 0u32);
+        let small = encode_drop_list(&[(-16, -8, 0x100)], &fn_index);
+        assert_eq!(small[0], 1);
+        let med_drops = vec![(-16, -8, 0x100); 300];
+        let med = encode_drop_list(&med_drops, &fn_index);
+        assert_eq!(med[0], 254);
+        assert_eq!(u16::from_le_bytes([med[1], med[2]]), 300);
+        let big_drops = vec![(-16, -8, 0x100); 70_000];
+        let big = encode_drop_list(&big_drops, &fn_index);
+        assert_eq!(big[0], 255);
+        assert_eq!(u32::from_le_bytes([big[1], big[2], big[3], big[4]]), 70_000);
+    }
+
+    #[test]
+    fn unwind_table_preserves_arm64_18bit_saved_regs_and_wide_fn_end() {
+        let target = haste_codegen::Target::find("aarch64-apple-darwin")
+            .or_else(|| haste_codegen::Target::find("x86_64-unknown-linux-gnu"))
+            .expect("target");
+        let mut exe = Executable::new(target);
+        let saved_arm64 = 0x3_FFFF | haste_codegen::UNWIND_ABORT_BIT;
+        let big_len = 0x0015_0000usize;
+        let code = AotCode::from_code(
+            &haste_codegen::Code::from_parts(
+                vec![0u8; big_len],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_saved_regs(saved_arm64),
+        );
+        let mut state = AotState::new(1).into_inner().expect("state");
+        state.functions[0] = Some(AotFn::Direct {
+            code,
+            relocs: Vec::new(),
+        });
+        let mut live = AotReach::new(1, &[0]);
+        live.order.push(0);
+        emit_unwind_table(
+            &state,
+            &live,
+            (&[0], &[0]),
+            (&[Some(0x200)], &[big_len as u32], &HashMap::default()),
+            &mut exe,
+        );
+        let off = exe.unwind_table_off.expect("unwind table") as usize;
+        let ro = exe.rodata_bytes();
+        let rec = &ro[off + 32..off + 32 + UNWIND_FN_REC_BYTES];
+        assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 0x200);
+        assert_eq!(
+            u32::from_le_bytes(rec[4..8].try_into().unwrap()),
+            0x200 + big_len as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+            saved_arm64
+        );
+        assert_eq!(u32::from_le_bytes(rec[12..16].try_into().unwrap()), 0);
+    }
 }

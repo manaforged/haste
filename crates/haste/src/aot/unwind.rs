@@ -18,21 +18,102 @@ pub(super) const STOP_FP_OFFSET: u32 = 0x20;
 pub(super) const REGS_PTR_OFFSET: u32 = 0x28;
 /// Byte offset of the active cleanup frame boundary inside the thread-local unwind state.
 const CLEANUP_FP_OFFSET: i32 = 32;
-/// Byte size of one function record in the AOT unwind table (`start, end, drop_start, drop_count, saved_regs`).
-pub(crate) const UNWIND_FN_REC_BYTES: usize = 20;
+pub(crate) const UNWIND_FN_REC_BYTES: usize = 16;
 
 pub(crate) const UNWIND_REC12_BYTES: usize = 12;
 
-fn scale_fn_rec_index(
+fn emit_read_signed(
     b: &mut FunctionBuilder<'_>,
-    idx: haste_codegen::Value,
-    c4: haste_codegen::Value,
-    c2: haste_codegen::Value,
-) -> haste_codegen::Value {
-    const _: () = assert!(UNWIND_FN_REC_BYTES == (1 << 4) + (1 << 2));
-    let b16 = b.ins().ishl(idx, c4);
-    let b4 = b.ins().ishl(idx, c2);
-    b.ins().iadd(b16, b4)
+    ptr: haste_codegen::Value,
+    tag: haste_codegen::Value,
+    i8_bit: i64,
+    i32_bit: i64,
+) -> (haste_codegen::Value, haste_codegen::Value) {
+    let b_i8 = b.create_block();
+    let b_not_i8 = b.create_block();
+    let b_i32 = b.create_block();
+    let b_i16 = b.create_block();
+    let b_join = b.create_block();
+    let out_val = b.append_block_param(b_join, Type::I64);
+    let out_ptr = b.append_block_param(b_join, Type::I64);
+
+    let m8 = b.ins().iconst(Type::I64, i8_bit);
+    let f8 = b.ins().band(tag, m8);
+    let is8 = b.ins().icmp_imm(IntCC::NotEqual, f8, 0);
+    b.ins().brif(is8, b_i8, &[], b_not_i8, &[]);
+
+    b.switch_to_block(b_i8);
+    let v8 = b.ins().load(Type::I8, ptr, 0);
+    let s8 = b.ins().sextend(Type::I64, v8);
+    let p8 = b.ins().iadd_imm(ptr, 1);
+    b.ins().jump(b_join, &[s8, p8]);
+
+    b.switch_to_block(b_not_i8);
+    let m32 = b.ins().iconst(Type::I64, i32_bit);
+    let f32 = b.ins().band(tag, m32);
+    let is32 = b.ins().icmp_imm(IntCC::NotEqual, f32, 0);
+    b.ins().brif(is32, b_i32, &[], b_i16, &[]);
+
+    b.switch_to_block(b_i32);
+    let v32 = b.ins().load(Type::I32, ptr, 0);
+    let s32 = b.ins().sextend(Type::I64, v32);
+    let p32 = b.ins().iadd_imm(ptr, 4);
+    b.ins().jump(b_join, &[s32, p32]);
+
+    b.switch_to_block(b_i16);
+    let v16 = b.ins().load(Type::I16, ptr, 0);
+    let s16 = b.ins().sextend(Type::I64, v16);
+    let p16 = b.ins().iadd_imm(ptr, 2);
+    b.ins().jump(b_join, &[s16, p16]);
+
+    b.switch_to_block(b_join);
+    (out_val, out_ptr)
+}
+
+fn emit_read_fn_idx(
+    b: &mut FunctionBuilder<'_>,
+    ptr: haste_codegen::Value,
+    tag: haste_codegen::Value,
+) -> (haste_codegen::Value, haste_codegen::Value) {
+    let b_u32 = b.create_block();
+    let b_not_u32 = b.create_block();
+    let b_u16 = b.create_block();
+    let b_u8 = b.create_block();
+    let b_join = b.create_block();
+    let out_val = b.append_block_param(b_join, Type::I64);
+    let out_ptr = b.append_block_param(b_join, Type::I64);
+
+    let m32 = b.ins().iconst(Type::I64, 128);
+    let f32 = b.ins().band(tag, m32);
+    let is32 = b.ins().icmp_imm(IntCC::NotEqual, f32, 0);
+    b.ins().brif(is32, b_u32, &[], b_not_u32, &[]);
+
+    b.switch_to_block(b_u32);
+    let v32 = b.ins().load(Type::I32, ptr, 0);
+    let u32v = b.ins().uextend(Type::I64, v32);
+    let p32 = b.ins().iadd_imm(ptr, 4);
+    b.ins().jump(b_join, &[u32v, p32]);
+
+    b.switch_to_block(b_not_u32);
+    let m16 = b.ins().iconst(Type::I64, 16);
+    let f16 = b.ins().band(tag, m16);
+    let is16 = b.ins().icmp_imm(IntCC::NotEqual, f16, 0);
+    b.ins().brif(is16, b_u16, &[], b_u8, &[]);
+
+    b.switch_to_block(b_u16);
+    let v16 = b.ins().load(Type::I16, ptr, 0);
+    let u16v = b.ins().uextend(Type::I64, v16);
+    let p16 = b.ins().iadd_imm(ptr, 2);
+    b.ins().jump(b_join, &[u16v, p16]);
+
+    b.switch_to_block(b_u8);
+    let v8 = b.ins().load(Type::I8, ptr, 0);
+    let u8v = b.ins().uextend(Type::I64, v8);
+    let p8 = b.ins().iadd_imm(ptr, 1);
+    b.ins().jump(b_join, &[u8v, p8]);
+
+    b.switch_to_block(b_join);
+    (out_val, out_ptr)
 }
 
 fn scale_rec12_index(
@@ -123,6 +204,7 @@ fn build_unwind_walk() -> Function {
     let count = b.append_block_param(init_done, Type::I64);
     let fn_recs = b.append_block_param(init_done, Type::I64);
     let drops_base = b.append_block_param(init_done, Type::I64);
+    let drop_fns_base = b.append_block_param(init_done, Type::I64);
     let site_count = b.append_block_param(init_done, Type::I64);
     let sites_base = b.append_block_param(init_done, Type::I64);
     let fp = b.append_block_param(frame_loop, Type::I64);
@@ -134,7 +216,8 @@ fn build_unwind_walk() -> Function {
     let is_final = b.append_block_param(drain_loop, Type::I8);
     let lo = b.append_block_param(bsearch, Type::I64);
     let hi = b.append_block_param(bsearch, Type::I64);
-    let idx = b.append_block_param(drop_loop, Type::I64);
+    let cur_ptr = b.append_block_param(drop_loop, Type::I64);
+    let rem = b.append_block_param(drop_loop, Type::I64);
     let d_arg0 = b.append_block_param(drain_invoke_call, Type::I64);
     let d_arg1 = b.append_block_param(drain_invoke_call, Type::I64);
     let arg = b.append_block_param(do_call, Type::I64);
@@ -175,7 +258,7 @@ fn build_unwind_walk() -> Function {
     b.ins().brif(
         no_table,
         init_done,
-        &[zero, zero, zero, zero, zero],
+        &[zero, zero, zero, zero, zero, zero],
         load_table,
         &[],
     );
@@ -183,14 +266,16 @@ fn build_unwind_walk() -> Function {
     b.switch_to_block(load_table);
     let t_count = b.ins().load(Type::I64, table_ptr, 0);
     let t_sites = b.ins().load(Type::I64, table_ptr, 8);
-    let t_sites_off = b.ins().load(Type::I64, table_ptr, 16);
-    let t_recs = b.ins().iadd_imm(table_ptr, 24);
-    let fn_bytes = scale_fn_rec_index(&mut b, t_count, c4, c2);
+    let t_drop_fns_off = b.ins().load(Type::I64, table_ptr, 16);
+    let t_sites_off = b.ins().load(Type::I64, table_ptr, 24);
+    let t_recs = b.ins().iadd_imm(table_ptr, 32);
+    let fn_bytes = b.ins().ishl(t_count, c4);
     let t_drops = b.ins().iadd(t_recs, fn_bytes);
+    let t_drop_fns = b.ins().iadd(table_ptr, t_drop_fns_off);
     let t_sites_base = b.ins().iadd(table_ptr, t_sites_off);
     b.ins().jump(
         init_done,
-        &[t_count, t_recs, t_drops, t_sites, t_sites_base],
+        &[t_count, t_recs, t_drops, t_drop_fns, t_sites, t_sites_base],
     );
 
     b.switch_to_block(init_done);
@@ -413,7 +498,7 @@ fn build_unwind_walk() -> Function {
     let diff = b.ins().isub(hi, lo);
     let half = b.ins().ushr(diff, c1);
     let mid = b.ins().iadd(lo, half);
-    let rec_off = scale_fn_rec_index(&mut b, mid, c4, c2);
+    let rec_off = b.ins().ishl(mid, c4);
     let rec_ptr = b.ins().iadd(fn_recs, rec_off);
     let start32 = b.ins().load(Type::I32, rec_ptr, 0);
     let fn_start = b.ins().uextend(Type::I64, start32);
@@ -429,40 +514,73 @@ fn build_unwind_walk() -> Function {
     let mid_p1 = b.ins().iadd_imm(mid, 1);
     b.ins().brif(above, bsearch, &[mid_p1, hi], drops_init, &[]);
 
+    let drops_cnt_chk = b.create_block();
+    let drops_cnt_u32 = b.create_block();
+    let drops_cnt_not32 = b.create_block();
+    let drops_cnt_u16 = b.create_block();
+    let drops_cnt_short = b.create_block();
+
     b.switch_to_block(drops_init);
-    let dstart32 = b.ins().load(Type::I32, rec_ptr, 8);
-    let dcount32 = b.ins().load(Type::I32, rec_ptr, 12);
-    let mask32 = b.ins().load(Type::I32, rec_ptr, 16);
-    let dstart = b.ins().uextend(Type::I64, dstart32);
-    let dcount = b.ins().uextend(Type::I64, dcount32);
+    let mask32 = b.ins().load(Type::I32, rec_ptr, 8);
     let fn_mask = b.ins().uextend(Type::I64, mask32);
-    let dend = b.ins().iadd(dstart, dcount);
-    b.ins().jump(drop_loop, &[dend]);
+    let doff32 = b.ins().load(Type::I32, rec_ptr, 12);
+    let doff = b.ins().uextend(Type::I64, doff32);
+    let has_drops = b.ins().icmp_imm(IntCC::NotEqual, doff, 0);
+    let dstart_ptr = b.ins().iadd(drops_base, doff);
+    b.ins()
+        .brif(has_drops, drops_cnt_chk, &[], restore_init, &[]);
+
+    b.switch_to_block(drops_cnt_chk);
+    let cnt8 = b.ins().load(Type::I8, dstart_ptr, 0);
+    let cnt0 = b.ins().uextend(Type::I64, cnt8);
+    let is_u32_cnt = b.ins().icmp_imm(IntCC::Equal, cnt0, 255);
+    b.ins()
+        .brif(is_u32_cnt, drops_cnt_u32, &[], drops_cnt_not32, &[]);
+
+    b.switch_to_block(drops_cnt_u32);
+    let cnt32 = b.ins().load(Type::I32, dstart_ptr, 1);
+    let wcnt32 = b.ins().uextend(Type::I64, cnt32);
+    let wp32 = b.ins().iadd_imm(dstart_ptr, 5);
+    b.ins().jump(drop_loop, &[wp32, wcnt32]);
+
+    b.switch_to_block(drops_cnt_not32);
+    let is_u16_cnt = b.ins().icmp_imm(IntCC::Equal, cnt0, 254);
+    b.ins()
+        .brif(is_u16_cnt, drops_cnt_u16, &[], drops_cnt_short, &[]);
+
+    b.switch_to_block(drops_cnt_u16);
+    let cnt16 = b.ins().load(Type::I16, dstart_ptr, 1);
+    let wcnt16 = b.ins().uextend(Type::I64, cnt16);
+    let wp16 = b.ins().iadd_imm(dstart_ptr, 3);
+    b.ins().jump(drop_loop, &[wp16, wcnt16]);
+
+    b.switch_to_block(drops_cnt_short);
+    let sp = b.ins().iadd_imm(dstart_ptr, 1);
+    b.ins().jump(drop_loop, &[sp, cnt0]);
 
     b.switch_to_block(drop_loop);
-    let has_more = b.ins().icmp(IntCC::UnsignedGreaterThan, idx, dstart);
+    let has_more = b.ins().icmp_imm(IntCC::NotEqual, rem, 0);
     b.ins().brif(has_more, drop_step, &[], restore_init, &[]);
 
     b.switch_to_block(drop_step);
-    let next_idx = b.ins().iadd_imm(idx, -1);
-    let doff = scale_rec12_index(&mut b, next_idx, c3, c2);
-    let dptr = b.ins().iadd(drops_base, doff);
-    let flag_off32 = b.ins().load(Type::I32, dptr, 4);
-    let flag_off = b.ins().sextend(Type::I64, flag_off32);
+    let next_rem = b.ins().iadd_imm(rem, -1);
+    let tag8 = b.ins().load(Type::I8, cur_ptr, 0);
+    let tag = b.ins().uextend(Type::I64, tag8);
+    let p1 = b.ins().iadd_imm(cur_ptr, 1);
+    let (flag_off, p2) = emit_read_signed(&mut b, p1, tag, 64, 8);
+    let (local_off, p3) = emit_read_signed(&mut b, p2, tag, 32, 4);
+    let (fn_idx, next_ptr) = emit_read_fn_idx(&mut b, p3, tag);
     let flag_ptr = b.ins().iadd(next_fp, flag_off);
     let flag = b.ins().load(Type::I8, flag_ptr, 0);
     let active = b.ins().icmp_imm(IntCC::NotEqual, flag, 0);
-    b.ins().brif(active, drop_run, &[], drop_loop, &[next_idx]);
+    b.ins()
+        .brif(active, drop_run, &[], drop_loop, &[next_ptr, next_rem]);
 
     b.switch_to_block(drop_run);
     b.ins().store(z8, flag_ptr, 0);
-    let local_off32 = b.ins().load(Type::I32, dptr, 0);
-    let local_off = b.ins().sextend(Type::I64, local_off32);
     let slot_ptr = b.ins().iadd(next_fp, local_off);
-    let drop_word32 = b.ins().load(Type::I32, dptr, 8);
-    let ind_mask32 = b.ins().iconst(Type::I32, 3);
-    let ind32 = b.ins().band(drop_word32, ind_mask32);
-    let is_ind = b.ins().icmp_imm(IntCC::NotEqual, ind32, 0);
+    let ind = b.ins().band(tag, c3);
+    let is_ind = b.ins().icmp_imm(IntCC::NotEqual, ind, 0);
     b.ins()
         .brif(is_ind, load_ind, &[], do_call, &[slot_ptr, zero]);
 
@@ -470,7 +588,7 @@ fn build_unwind_walk() -> Function {
     let deref_ptr = b.ins().load(Type::I64, slot_ptr, 0);
     let is_wide = b.ins().icmp_imm(
         IntCC::Equal,
-        ind32,
+        ind,
         i64::from(haste_codegen::UnwindArg::Wide.as_u8()),
     );
     b.ins()
@@ -481,15 +599,15 @@ fn build_unwind_walk() -> Function {
     b.ins().jump(do_call, &[deref_ptr, wide_meta]);
 
     b.switch_to_block(do_call);
-    let drop_word_call = b.ins().load(Type::I32, dptr, 8);
-    let fn_mask32 = b.ins().iconst(Type::I32, !3i64);
-    let fn_off32 = b.ins().band(drop_word_call, fn_mask32);
+    let fn_tbl_off = b.ins().ishl(fn_idx, c2);
+    let fn_tbl_ptr = b.ins().iadd(drop_fns_base, fn_tbl_off);
+    let fn_off32 = b.ins().load(Type::I32, fn_tbl_ptr, 0);
     let fn_off = b.ins().uextend(Type::I64, fn_off32);
     let drop_fn = b.ins().iadd(text_base, fn_off);
     b.ins().store(my_fp, state_ptr, CLEANUP_FP_OFFSET);
     b.ins().call_indirect(drop_sig, drop_fn, &[arg, arg1]);
     b.ins().store(cleanup_fp, state_ptr, CLEANUP_FP_OFFSET);
-    b.ins().jump(drop_loop, &[next_idx]);
+    b.ins().jump(drop_loop, &[next_ptr, next_rem]);
 
     b.switch_to_block(restore_init);
     let abort_flag = b.ins().band(fn_mask, abort_bit);

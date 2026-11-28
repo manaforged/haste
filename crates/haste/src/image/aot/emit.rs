@@ -10,7 +10,7 @@ use crate::lower::{SymbolSource, VtableEntry, Word};
 use crate::sync::lock;
 
 use super::super::Image;
-use super::{AotCode, AotFn, AotReach, AotState, AotStatic, icf, rodata, vdce};
+use super::{AotCode, AotFn, AotReach, AotState, AotStatic, icf, outline, rodata, vdce};
 
 const FN_ALIGN: u32 = 16;
 
@@ -138,11 +138,11 @@ fn patch_pending_relocs(
     state: &AotState,
     syms: &SymTable<'_>,
     fn_offs: &[Option<u32>],
-    pending: Vec<(u32, &Arc<AotCode>, &[SymbolSource])>,
+    pending: Vec<(u32, outline::PendingRelocs<'_>, &[SymbolSource])>,
     exe: &mut Executable,
 ) -> Result<()> {
-    for (off, code, relocs) in pending {
-        for reloc in code.relocs() {
+    for (off, code_relocs, relocs) in pending {
+        for reloc in code_relocs.as_slice() {
             let target_sym = if let Some(rt) = reloc.as_runtime() {
                 Symbol::Runtime(rt)
             } else if matches!(reloc.kind, RelocKind::Arm64Call26 | RelocKind::PcRel32)
@@ -165,16 +165,46 @@ fn emit_functions(
     (syms, dict_bodies): (&SymTable<'_>, &HashMap<usize, u32>),
     (roots, canon): (&[usize], &[usize]),
     exe: &mut Executable,
-) -> Result<Vec<Option<u32>>> {
+) -> Result<(Vec<Option<u32>>, Vec<u32>)> {
     let mut fn_offs = vec![None; state.functions.len()];
+    let mut fn_lens = vec![0u32; state.functions.len()];
     let mut pending = Vec::new();
+    let mut outliner = outline::ColdOutliner::new();
+
     for &idx in &live.order {
         let leader = canon[roots[idx]];
         if fn_offs[leader].is_none() {
             fn_offs[leader] = match &state.functions[leader] {
                 Some(AotFn::Direct { code, relocs }) => {
-                    let off = place(exe, code, debug_info, fn_align);
-                    pending.push((off, code, relocs.as_slice()));
+                    let ol = outliner.try_outline(
+                        target.arch,
+                        code,
+                        relocs,
+                        &|r, rs| outline::translate_cold(r, rs, state, &|s| syms.translate(s)),
+                        exe,
+                    )?;
+                    let (bytes, pend, stub_calls) = match ol {
+                        Some(o) => (
+                            Some(o.bytes),
+                            outline::PendingRelocs::Owned(o.relocs),
+                            o.stub_calls,
+                        ),
+                        None => (None, outline::PendingRelocs::Code(code), Vec::new()),
+                    };
+                    let slice = bytes.as_deref().unwrap_or(code.bytes());
+                    let align =
+                        fn_align.unwrap_or(if code.loops().is_empty() { 4 } else { FN_ALIGN });
+                    let off = exe.function(
+                        slice,
+                        align,
+                        code.loops(),
+                        if debug_info { code.lines() } else { &[] },
+                    );
+                    fn_lens[leader] = slice.len() as u32;
+                    for (call_rel, stub_off) in stub_calls {
+                        exe.patch(off + call_rel, RelocKind::PcRel32, Symbol::Text(stub_off));
+                    }
+                    pending.push((off, pend, relocs.as_slice()));
                     Some(off)
                 }
                 Some(AotFn::Dict { body, relocs }) => Some(place_dict_fn(
@@ -188,9 +218,10 @@ fn emit_functions(
             };
         }
         fn_offs[idx] = fn_offs[leader];
+        fn_lens[idx] = fn_lens[leader];
     }
     patch_pending_relocs(state, syms, &fn_offs, pending, exe)?;
-    Ok(fn_offs)
+    Ok((fn_offs, fn_lens))
 }
 
 fn emit_static_syms(
@@ -343,7 +374,7 @@ impl Image {
         exe.text.reserve(live.order.len().saturating_mul(64));
         exe.relocs.reserve(live.order.len().saturating_mul(4));
         exe.fn_starts.reserve(live.order.len());
-        let fn_offs = emit_functions(
+        let (fn_offs, fn_lens) = emit_functions(
             &state,
             &live,
             (target, debug_info, fn_align),
@@ -356,7 +387,7 @@ impl Image {
                 &state,
                 &live,
                 (&roots, &canon),
-                (&fn_offs, &dict_bodies),
+                (&fn_offs, &fn_lens, &dict_bodies),
                 &mut exe,
             );
         }

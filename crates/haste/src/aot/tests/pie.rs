@@ -72,13 +72,16 @@ fn elf_pie_et_dyn_relro_flags_and_relative_relocs() {
             target.triple
         );
 
-        let (mut rela_va, mut rela_sz, mut dt_flags, mut dt_flags_1) = (0u64, 0u64, 0u64, 0u64);
+        let (mut rela_va, mut rela_sz, mut relr_va, mut relr_sz, mut dt_flags, mut dt_flags_1) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         for pos in (*dyn_off..dyn_off + dyn_len).step_by(16) {
             let tag = read_u64(&bytes, pos);
             let val = read_u64(&bytes, pos + 8);
             match tag {
                 7 => rela_va = val,
                 8 => rela_sz = val,
+                35 => relr_sz = val,
+                36 => relr_va = val,
                 30 => dt_flags = val,
                 0x6FFF_FFFB => dt_flags_1 = val,
                 _ => {}
@@ -109,6 +112,34 @@ fn elf_pie_et_dyn_relro_flags_and_relative_relocs() {
             let r_addend = read_u64(&bytes, pos + 16);
             if (r_info & 0xFFFF_FFFF) == want_rel_type {
                 relatives.push((r_off, r_addend));
+            }
+        }
+        let (_, _, data_off, _) = sections.iter().find(|(n, ..)| n == ".data").expect(".data");
+        let read_in_place = |va: u64| -> u64 {
+            if va >= *data_va {
+                read_u64(&bytes, *data_off + (va - *data_va) as usize)
+            } else {
+                read_u64(&bytes, *ro_off + (va - *ro_va) as usize)
+            }
+        };
+        let mut where_va = 0u64;
+        for pos in (relr_va as usize..(relr_va + relr_sz) as usize).step_by(8) {
+            let entry = read_u64(&bytes, pos);
+            if (entry & 1) == 0 {
+                relatives.push((entry, read_in_place(entry)));
+                where_va = entry + 8;
+            } else {
+                let mut mask = entry >> 1;
+                let mut bit = 0u64;
+                while mask != 0 {
+                    if (mask & 1) != 0 {
+                        let va = where_va + bit * 8;
+                        relatives.push((va, read_in_place(va)));
+                    }
+                    mask >>= 1;
+                    bit += 1;
+                }
+                where_va += 63 * 8;
             }
         }
         assert_eq!(
