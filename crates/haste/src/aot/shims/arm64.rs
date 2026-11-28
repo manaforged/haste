@@ -524,26 +524,33 @@ fn emit_arm64_realloc(c: &Emit<'_>, addrs: SectionAddrs, out: &mut Buf) -> Resul
     Ok(())
 }
 
-fn emit_arm64_fill_once(c: &Emit<'_>, out: &mut Buf) -> Result<()> {
+fn emit_arm64_fill_once(c: &Emit<'_>, os: Os, out: &mut Buf) -> Result<()> {
     out.words(&[
-        0xA9BE_7BFD,
+        0xA9BD_7BFD,
         0xA901_53F3,
+        0xF900_13F5,
         0xAA00_03F3,
         0xAA01_03F4,
-        0x5280_004A,
     ]);
+    match os {
+        Os::Darwin => out.words(&[0xD53B_D075, 0x927D_F2B5]),
+        Os::Windows => out.u32(0xAA12_03F5),
+        Os::Linux => out.u32(0xD53B_D055),
+    }
     let retry = out.pos();
     c.words_call(
         &[
-            0x085F_FE68,
-            0x3500_00E8,
-            0x0809_FE6A,
+            0xC85F_FE68,
+            0xB500_00E8,
+            0xC809_FE75,
             0x35FF_FFA9,
             0xD63F_0280,
-            0x5280_0028,
-            0x089F_FE68,
-            0x1400_0005,
-            0x7100_051F,
+            0xD280_0028,
+            0xC89F_FE68,
+            0x1400_0007,
+            0xF100_051F,
+            0x5400_00A0,
+            0xEB15_011F,
             0x5400_0060,
         ],
         c.pick("SwitchToThread", "sched_yield"),
@@ -552,8 +559,9 @@ fn emit_arm64_fill_once(c: &Emit<'_>, out: &mut Buf) -> Result<()> {
     let back = ((retry as isize - out.pos() as isize) >> 2) as u32;
     out.words(&[
         0x1400_0000 | (back & 0x03FF_FFFF),
+        0xF940_13F5,
         0xA941_53F3,
-        0xA8C2_7BFD,
+        0xA8C3_7BFD,
         0xD65F_03C0,
     ]);
     Ok(())
@@ -608,7 +616,7 @@ pub(super) fn emit_shim_arm64(
         Shim::Alloc => emit_arm64_alloc(&c, addrs, out)?,
         Shim::AllocZeroed => emit_arm64_alloc_zeroed(&c, addrs, out)?,
         Shim::Realloc => emit_arm64_realloc(&c, addrs, out)?,
-        Shim::FillOnce => emit_arm64_fill_once(&c, out)?,
+        Shim::FillOnce => emit_arm64_fill_once(&c, os, out)?,
         Shim::ThreadCell if addrs.tlv_desc != 0 => {
             tls::emit_arm64_tlv_thread_cell(&c, addrs.tlv_desc, addrs.thread_tls, out)?
         }

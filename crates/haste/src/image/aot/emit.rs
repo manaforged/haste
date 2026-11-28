@@ -204,7 +204,9 @@ fn emit_static_syms(
             continue;
         };
         let sym = match entry {
-            AotStatic::Local(size) => Symbol::Bss(exe.bss(*size + 1, 16)),
+            AotStatic::Local(size) => {
+                Symbol::Bss(exe.bss(crate::image::static_cell_size(*size), 16))
+            }
             AotStatic::Foreign {
                 weak: false,
                 host: Some(host),

@@ -99,7 +99,7 @@ pub(crate) fn cache_with_toolchain_substrate(
 fn open_toolchain_layer(
     workspace: &graph::Workspace,
 ) -> Option<(u64, u64, haste_codegen::Target, Option<Arc<Substrate>>)> {
-    if !enabled() {
+    if !enabled() || !crate::scripts::sysroot_scripts_settled(workspace) {
         return None;
     }
     let target = crate::host_target();
