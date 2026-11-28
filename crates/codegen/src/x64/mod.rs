@@ -169,7 +169,20 @@ pub(in crate::x64) fn compile_with_features(
         })
         .flatten();
     let (base, bias) = if framed && !keeps {
-        (Reg::Rsp, frame.size as i32)
+        let saved_bytes = frame.saves.len() as u32 * 8;
+        let odd_empty = frame.float_saves.is_empty()
+            && saved_bytes % 16 == 8
+            && abi.stack == 0
+            && frame.size == crate::frame::round(saved_bytes, 16)
+            && frame.slots.iter().all(|&off| off == 0)
+            && frame.values.iter().all(|&off| off == 0)
+            && !has_edge_stack_scratch(func, &plan, &frame);
+        let bias = if odd_empty {
+            saved_bytes as i32 - 8
+        } else {
+            frame.size as i32
+        };
+        (Reg::Rsp, bias)
     } else {
         (Reg::Rbp, 0)
     };
@@ -374,4 +387,38 @@ fn plan_loop_aligns(func: &Function, order: &[Block], full: bool) -> Vec<u8> {
         }
     }
     align_loops
+}
+
+fn has_edge_stack_scratch(
+    func: &Function,
+    plan: &Plan<Reg>,
+    frame: &crate::frame::Frame<Reg>,
+) -> bool {
+    let mut uses_stack = false;
+    let mut check = |block: Block, args: &[Value]| {
+        if uses_stack {
+            return;
+        }
+        for step in crate::frame::edge_steps(
+            func,
+            &plan.locations,
+            &frame.values,
+            args,
+            &func.blocks[block.index()].params,
+        ) {
+            if matches!(
+                step,
+                crate::frame::Step::Save(_, crate::frame::EdgeScratch::Stack(_))
+            ) {
+                uses_stack = true;
+                return;
+            }
+        }
+    };
+    for block in &func.blocks {
+        for &inst in &block.insts {
+            crate::frame::terminator_edges(&func.insts[inst.index()].op, &mut check);
+        }
+    }
+    uses_stack
 }

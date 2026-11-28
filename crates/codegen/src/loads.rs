@@ -260,3 +260,8 @@ pub(crate) fn run(func: &mut Function, post_inline: bool, target: &crate::Target
     changed |= regroup::run(func, (!changed).then_some(&prov));
     domain(changed)
 }
+
+#[cfg(test)]
+pub(crate) fn run_regroup(func: &mut Function) -> bool {
+    regroup::run(func, None)
+}

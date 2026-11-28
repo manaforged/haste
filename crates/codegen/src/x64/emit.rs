@@ -76,7 +76,7 @@ impl<'a> Emitter<'a> for Emit<'a> {
                     self.asm.push(reg);
                 }
             }
-            self.frame.size + 8 - saved_bytes
+            self.bias as u32 + 8 - saved_bytes
         } else {
             self.asm.push(Reg::Rbp);
             self.asm.mov(Reg::Rbp, Reg::Rsp);
