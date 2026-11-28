@@ -1,3 +1,5 @@
+mod arm64;
+
 use anyhow::Result;
 use haste_codegen::{Arch, RelocKind, StencilReloc};
 use rustc_hash::FxHashMap as HashMap;
@@ -51,6 +53,9 @@ impl ColdOutliner {
         translate: &dyn Fn(&StencilReloc, &[SymbolSource]) -> Result<Option<Symbol>>,
         exe: &mut Executable,
     ) -> Result<Option<Outlined>> {
+        if arch == Arch::Arm64 {
+            return arm64::try_outline_arm64(&mut self.stubs, code, relocs, translate, exe);
+        }
         if arch != Arch::X64 || code.bytes().len() < 32 {
             return Ok(None);
         }

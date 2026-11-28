@@ -640,13 +640,13 @@ impl<'a> Emitter<'a> for Emit<'a> {
     }
 
     fn finish(mut self, _starts: &mut [u32]) -> Result<Code, String> {
-        self.emit_cold_calls();
-        self.asm.maybe_island()?;
         if let Some(label) = self.trap_label.take() {
             self.asm.bind(label);
             self.asm.brk();
         }
         emit_stubs(&mut self)?;
+        self.asm.maybe_island()?;
+        self.emit_cold_calls();
         Ok(Code {
             bytes: self.asm.finish()?,
             sites: self.sites,

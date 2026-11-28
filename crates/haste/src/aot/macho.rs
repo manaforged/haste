@@ -1,3 +1,5 @@
+mod dyld;
+
 use anyhow::Result;
 use haste_codegen::{Arch, Os};
 
@@ -240,76 +242,7 @@ fn build_func_starts(
     buf.0
 }
 
-fn write_bind_dylib(bind: &mut Buf, ordinal: Option<usize>) {
-    match ordinal {
-        Some(ord) if ord <= 15 => bind.u8(0x10 | ord as u8),
-        Some(ord) => {
-            bind.u8(0x20);
-            bind.uleb(ord as u64);
-        }
-        None => bind.u8(0x3E),
-    }
-}
-
-fn build_dyld_info(
-    exe: &Executable,
-    plan: &Plan<'_>,
-    data_in_seg: u64,
-    rodata_in_seg: u64,
-    tlv_in_seg: Option<u64>,
-    ordinals: &[Option<usize>],
-) -> (Vec<u8>, Vec<u8>) {
-    let mut rebase = Buf::new();
-    let mut ptrs: Vec<u64> = exe
-        .pointers
-        .iter()
-        .filter(|p| !matches!(p.symbol, Symbol::Word(_)))
-        .map(|p| if p.in_rodata { rodata_in_seg } else { data_in_seg } + u64::from(p.offset))
-        .collect();
-    ptrs.sort_unstable();
-    ptrs.dedup();
-    if !ptrs.is_empty() {
-        rebase.u8(0x11);
-        ptrs.into_iter().for_each(|off| {
-            rebase.u8(0x22);
-            rebase.uleb(off);
-            rebase.u8(0x51);
-        });
-        rebase.u8(0);
-    }
-    let mut bind = Buf::new();
-    if !plan.imports.is_empty() || tlv_in_seg.is_some() {
-        bind.u8(0x51);
-        let mut cur_ord: Option<Option<usize>> = None;
-        for (i, imp) in plan.imports.iter().enumerate() {
-            let target_ord = ordinals.get(i).copied().flatten();
-            if cur_ord != Some(target_ord) {
-                write_bind_dylib(&mut bind, target_ord);
-                cur_ord = Some(target_ord);
-            }
-            let name = imp.name;
-            bind.u8(0x40);
-            bind.bytes(exe.target.symbol_prefix.as_bytes());
-            bind.bytes(name.as_bytes());
-            bind.u8(0);
-            bind.u8(0x72);
-            bind.uleb((i * 8) as u64);
-            bind.u8(0x90);
-        }
-        if let Some(off) = tlv_in_seg {
-            bind.u8(0x11);
-            bind.u8(0x40);
-            bind.bytes(exe.target.symbol_prefix.as_bytes());
-            bind.bytes(b"_tlv_bootstrap");
-            bind.u8(0);
-            bind.u8(0x72);
-            bind.uleb(off);
-            bind.u8(0x90);
-        }
-        bind.u8(0);
-    }
-    (rebase.0, bind.0)
-}
+use dyld::build_dyld_info;
 
 fn write_seg(
     out: &mut Buf,

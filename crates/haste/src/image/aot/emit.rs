@@ -201,8 +201,13 @@ fn emit_functions(
                         if debug_info { code.lines() } else { &[] },
                     );
                     fn_lens[leader] = slice.len() as u32;
+                    let stub_reloc = if target.arch == haste_codegen::Arch::Arm64 {
+                        RelocKind::Arm64Call26
+                    } else {
+                        RelocKind::PcRel32
+                    };
                     for (call_rel, stub_off) in stub_calls {
-                        exe.patch(off + call_rel, RelocKind::PcRel32, Symbol::Text(stub_off));
+                        exe.patch(off + call_rel, stub_reloc, Symbol::Text(stub_off));
                     }
                     pending.push((off, pend, relocs.as_slice()));
                     Some(off)
