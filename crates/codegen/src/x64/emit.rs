@@ -257,8 +257,8 @@ impl<'a> Emitter<'a> for Emit<'a> {
             self.asm.bind(label);
             self.ud2();
         }
-        self.emit_cold_calls();
         emit_stubs(&mut self)?;
+        self.emit_cold_calls();
         self.relocs.extend(
             self.asm
                 .rips

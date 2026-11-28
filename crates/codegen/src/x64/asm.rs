@@ -279,6 +279,7 @@ pub(crate) struct Asm {
     /// The offset and symbol of each `rip`-relative displacement, holding its addend.
     pub(super) rips: Vec<(u32, u32)>,
     pub(super) aligns: Vec<(u32, u8)>,
+    last_bind: Option<u32>,
 }
 
 impl Asm {
@@ -452,7 +453,9 @@ impl Asm {
     pub fn bind(&mut self, label: Label) {
         self.tail = None;
         self.zeros = None;
-        self.labels[label.0 as usize] = Some(self.pos());
+        let pos = self.pos();
+        self.last_bind = Some(pos);
+        self.labels[label.0 as usize] = Some(pos);
     }
 
     fn fixup(&mut self, label: Label, disp: Disp) {
@@ -466,6 +469,22 @@ impl Asm {
 
     pub fn jmp(&mut self, label: Label) {
         self.flags_overwritten();
+        let pos = self.pos();
+        if self.last_bind != Some(pos)
+            && self.aligns.last().map(|a| a.0) != Some(pos)
+            && self.labels[label.0 as usize].is_some()
+            && let Some(prev) = self.fixups.last_mut()
+            && prev.disp == Disp::Jcc
+            && prev.at + 4 == pos
+            && self.labels[prev.label.0 as usize].is_none()
+        {
+            let fwd = prev.label;
+            self.code[(prev.at - 1) as usize] ^= 1;
+            prev.label = label;
+            self.code.push(0xE9);
+            self.fixup(fwd, Disp::Jmp);
+            return;
+        }
         self.code.push(0xE9);
         self.fixup(label, Disp::Jmp);
     }

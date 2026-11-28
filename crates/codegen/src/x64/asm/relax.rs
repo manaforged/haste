@@ -159,7 +159,43 @@ impl Asm {
         i8::try_from(i64::from(moves.map(target)) - i64::from(moves.map_end(fixup.at + 4))).is_ok()
     }
 
+    fn thread_jumps(&mut self) {
+        if self.fixups.is_empty() {
+            return;
+        }
+        let next_of = |label: Label| -> Option<Label> {
+            let pos = self.labels[label.0 as usize]?;
+            let idx = self
+                .fixups
+                .binary_search_by_key(&(pos + 1), |f| f.at)
+                .ok()?;
+            let f = self.fixups[idx];
+            (f.disp == Disp::Jmp && f.label.0 != label.0).then_some(f.label)
+        };
+        let resolve = |mut label: Label| -> Label {
+            for _ in 0..8 {
+                let Some(next) = next_of(label) else {
+                    break;
+                };
+                label = next;
+            }
+            label
+        };
+        let resolved: Vec<Label> = (0..self.labels.len())
+            .map(|i| resolve(Label(i as u32)))
+            .collect();
+        for fixup in &mut self.fixups {
+            if matches!(fixup.disp, Disp::Jmp | Disp::Jcc) {
+                fixup.label = resolved[fixup.label.0 as usize];
+            }
+        }
+        for (_, _, target) in &mut self.table_fixups {
+            *target = resolved[target.0 as usize];
+        }
+    }
+
     pub fn relax(&mut self) -> Moves {
+        self.thread_jumps();
         let mut short: Vec<bool> = self
             .fixups
             .iter()
@@ -258,5 +294,76 @@ impl Asm {
             self.code[at..at + 4].copy_from_slice(&(relative as i32).to_le_bytes());
         }
         Ok(self.code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Asm, Cond};
+
+    #[test]
+    fn latch_inversion_flips_jcc_and_swaps_targets() {
+        let mut a = Asm::default();
+        let head = a.label();
+        let exit = a.label();
+        a.bind(head);
+        a.code.push(0xC3);
+        a.jcc(Cond::E, exit);
+        a.jmp(head);
+        a.bind(exit);
+        a.code.push(0xC3);
+        a.relax();
+        let code = a.finish().unwrap();
+        assert_eq!(code[1], 0x75);
+        assert_eq!(code[2] as i8, -3);
+        assert_eq!(code[3], 0xEB);
+        assert_eq!(code[4] as i8, 0);
+    }
+
+    #[test]
+    fn latch_inversion_skips_intervening_bind() {
+        let mut a = Asm::default();
+        let head = a.label();
+        let mid = a.label();
+        let exit = a.label();
+        a.bind(head);
+        a.code.push(0xC3);
+        a.jcc(Cond::E, exit);
+        a.bind(mid);
+        a.jmp(head);
+        a.bind(exit);
+        a.code.push(0xC3);
+        a.relax();
+        let code = a.finish().unwrap();
+        assert_eq!(code[1], 0x74);
+        assert_eq!(code[2] as i8, 2);
+        assert_eq!(code[3], 0xEB);
+        assert_eq!(code[4] as i8, -5);
+    }
+
+    #[test]
+    fn thread_jumps_follows_chain_and_survives_cycle() {
+        let mut a = Asm::default();
+        let l1 = a.label();
+        let l2 = a.label();
+        let dest = a.label();
+        let c1 = a.label();
+        let c2 = a.label();
+        a.jcc(Cond::Ne, l1);
+        a.code.push(0xC3);
+        a.bind(l1);
+        a.jmp(l2);
+        a.bind(l2);
+        a.jmp(dest);
+        a.bind(dest);
+        a.code.push(0xC3);
+        a.bind(c1);
+        a.jmp(c2);
+        a.bind(c2);
+        a.jmp(c1);
+        a.relax();
+        let code = a.finish().unwrap();
+        assert_eq!(code[0], 0x75);
+        assert_eq!(code[1] as i8, 5);
     }
 }
