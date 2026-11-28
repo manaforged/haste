@@ -143,8 +143,11 @@ impl<'a> Ranges<'a> {
         epoch: &mut u32,
     ) -> bool {
         let mut narrowed = false;
+        let has_incoming = !info.incoming.is_empty();
         for &block in order {
-            narrowed |= self.refine_params(func, info, block);
+            if has_incoming {
+                narrowed |= self.refine_params(func, info, block);
+            }
             bump_epoch(epoch, falls_through);
             for &p in &func.blocks[block.index()].params {
                 if func.ty(p).is_small_int() {
@@ -610,14 +613,22 @@ impl<'a> Ranges<'a> {
             .map(|inst| &func.insts[inst.index()].op)
     }
 
+    #[inline]
+    pub(super) fn bounds(&self, value: Value) -> (u64, u64) {
+        self.table[value.index()]
+    }
+
     /// The range of `value` its definition proves.
+    #[inline]
     pub(crate) fn of(&self, value: Value) -> Fact {
         let (lo, hi) = self.table[value.index()];
         Fact::range(lo, hi)
     }
 
     /// The constant `value` holds, read unsigned at its width, when its range is one value.
+    #[inline]
     pub(super) fn constant(&self, value: Value) -> Option<u64> {
-        self.of(value).exact()
+        let (lo, hi) = self.table[value.index()];
+        (lo == hi).then_some(lo)
     }
 }

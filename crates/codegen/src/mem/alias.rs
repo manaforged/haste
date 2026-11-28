@@ -330,20 +330,60 @@ pub(crate) fn clobbers_load(
 }
 
 #[derive(Clone)]
-pub(crate) struct KnownLoads {
-    slots: HashMap<StackSlot, Vec<(i64, Type, Value)>>,
-    addrs: HashMap<MemBase, (MemRoot, Vec<(i64, Type, Value)>)>,
+enum LoadEntries {
+    One([(i64, Type, Value); 1]),
+    Many(Vec<(i64, Type, Value)>),
 }
 
-fn store_entry(list: &mut Vec<(i64, Type, Value)>, offset: i64, ty: Type, value: Value) {
-    if let Some(entry) = list
-        .iter_mut()
-        .find(|(off, t, _)| *off == offset && *t == ty)
-    {
-        entry.2 = value;
-    } else {
-        list.push((offset, ty, value));
+impl LoadEntries {
+    #[inline]
+    fn as_slice(&self) -> &[(i64, Type, Value)] {
+        match self {
+            Self::One(one) => one,
+            Self::Many(many) => many,
+        }
     }
+
+    #[inline]
+    fn store(&mut self, offset: i64, ty: Type, value: Value) {
+        match self {
+            Self::One([entry]) => {
+                if entry.0 == offset && entry.1 == ty {
+                    entry.2 = value;
+                } else {
+                    let prev = *entry;
+                    *self = Self::Many(vec![prev, (offset, ty, value)]);
+                }
+            }
+            Self::Many(list) => {
+                if let Some(entry) = list
+                    .iter_mut()
+                    .find(|(off, t, _)| *off == offset && *t == ty)
+                {
+                    entry.2 = value;
+                } else {
+                    list.push((offset, ty, value));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn retain_non_empty(&mut self, mut keep: impl FnMut(i64, Type, Value) -> bool) -> bool {
+        match self {
+            Self::One([(off, t, v)]) => keep(*off, *t, *v),
+            Self::Many(list) => {
+                list.retain(|&(off, t, v)| keep(off, t, v));
+                !list.is_empty()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct KnownLoads {
+    slots: HashMap<StackSlot, LoadEntries>,
+    addrs: HashMap<MemBase, (MemRoot, LoadEntries)>,
 }
 
 fn write_may_alias_any_slot(wloc: MemLoc, prov: &Provenance) -> bool {
@@ -389,7 +429,7 @@ impl KnownLoads {
 
     pub(crate) fn entries_for(&self, base: MemBase) -> &[(i64, Type, Value)] {
         match base {
-            MemBase::Slot(s) => self.slots.get(&s).map_or(&[], Vec::as_slice),
+            MemBase::Slot(s) => self.slots.get(&s).map_or(&[], LoadEntries::as_slice),
             _ => self
                 .addrs
                 .get(&base)
@@ -400,15 +440,16 @@ impl KnownLoads {
     pub(crate) fn remember(&mut self, loc: MemLoc, ty: Type, value: Value) {
         match loc.base {
             MemBase::Slot(s) => {
-                let list = self.slots.entry(s).or_default();
-                store_entry(list, loc.offset, ty, value);
+                self.slots
+                    .entry(s)
+                    .and_modify(|list| list.store(loc.offset, ty, value))
+                    .or_insert_with(|| LoadEntries::One([(loc.offset, ty, value)]));
             }
             _ => {
-                let (_, list) = self
-                    .addrs
+                self.addrs
                     .entry(loc.base)
-                    .or_insert_with(|| (loc.root, Vec::new()));
-                store_entry(list, loc.offset, ty, value);
+                    .and_modify(|(_, list)| list.store(loc.offset, ty, value))
+                    .or_insert_with(|| (loc.root, LoadEntries::One([(loc.offset, ty, value)])));
             }
         }
     }
@@ -419,14 +460,15 @@ impl KnownLoads {
 
     fn retain_slot(&mut self, s: StackSlot, wloc: MemLoc, prov: &Provenance, at: Option<Inst>) {
         if let Some(entries) = self.slots.get_mut(&s) {
-            if wloc.base == MemBase::Slot(s) && !prov.has_private_frame() {
-                entries.retain(|&(off, t, _)| !wloc.overlaps(MemLoc::slot(s, off, t.bytes())));
+            let keep = if wloc.base == MemBase::Slot(s) && !prov.has_private_frame() {
+                entries
+                    .retain_non_empty(|off, t, _| !wloc.overlaps(MemLoc::slot(s, off, t.bytes())))
             } else {
-                entries.retain(|&(off, t, _)| {
+                entries.retain_non_empty(|off, t, _| {
                     !may_alias_at(wloc, MemLoc::slot(s, off, t.bytes()), prov, at)
-                });
-            }
-            if entries.is_empty() {
+                })
+            };
+            if !keep {
                 self.slots.remove(&s);
             }
         }
@@ -448,12 +490,9 @@ impl KnownLoads {
             match base_may_alias_at(wloc, root, base, prov, at) {
                 Some(false) => true,
                 Some(true) => false,
-                None => {
-                    entries.retain(|&(off, t, _)| {
-                        !may_alias_at(wloc, MemLoc::slot(s, off, t.bytes()), prov, at)
-                    });
-                    !entries.is_empty()
-                }
+                None => entries.retain_non_empty(|off, t, _| {
+                    !may_alias_at(wloc, MemLoc::slot(s, off, t.bytes()), prov, at)
+                }),
             }
         });
     }
@@ -490,12 +529,9 @@ impl KnownLoads {
             match base_may_alias_at(wloc, *root, base, prov, at) {
                 Some(false) => true,
                 Some(true) => false,
-                None => {
-                    entries.retain(|&(off, t, _)| {
-                        !may_alias_at(wloc, MemLoc::new(*root, base, off, t.bytes()), prov, at)
-                    });
-                    !entries.is_empty()
-                }
+                None => entries.retain_non_empty(|off, t, _| {
+                    !may_alias_at(wloc, MemLoc::new(*root, base, off, t.bytes()), prov, at)
+                }),
             }
         });
     }
@@ -558,12 +594,9 @@ impl KnownLoads {
                     match base_may_alias_at(w, root, base, prov, at) {
                         Some(false) => true,
                         Some(true) => false,
-                        None => {
-                            entries.retain(|&(off, t, _)| {
-                                !may_alias_at(w, MemLoc::slot(s, off, t.bytes()), prov, at)
-                            });
-                            !entries.is_empty()
-                        }
+                        None => entries.retain_non_empty(|off, t, _| {
+                            !may_alias_at(w, MemLoc::slot(s, off, t.bytes()), prov, at)
+                        }),
                     }
                 });
             }
@@ -582,12 +615,9 @@ impl KnownLoads {
             match base_may_alias_at(w, *root, base, prov, at) {
                 Some(false) => true,
                 Some(true) => false,
-                None => {
-                    entries.retain(|&(off, t, _)| {
-                        !may_alias_at(w, MemLoc::new(*root, base, off, t.bytes()), prov, at)
-                    });
-                    !entries.is_empty()
-                }
+                None => entries.retain_non_empty(|off, t, _| {
+                    !may_alias_at(w, MemLoc::new(*root, base, off, t.bytes()), prov, at)
+                }),
             }
         });
     }
@@ -648,10 +678,9 @@ impl KnownLoads {
                 if base_uniform {
                     return !clobbers_load(func, op, MemLoc::slot(s, 0, 1), prov);
                 }
-                entries.retain(|&(off, t, _)| {
+                entries.retain_non_empty(|off, t, _| {
                     !clobbers_load(func, op, MemLoc::slot(s, off, t.bytes()), prov)
-                });
-                !entries.is_empty()
+                })
             });
         }
         self.addrs.retain(|&base, (root, entries)| {
@@ -667,10 +696,9 @@ impl KnownLoads {
             if base_uniform {
                 return !clobbers_load(func, op, MemLoc::new(*root, base, 0, 1), prov);
             }
-            entries.retain(|&(off, t, _)| {
+            entries.retain_non_empty(|off, t, _| {
                 !clobbers_load(func, op, MemLoc::new(*root, base, off, t.bytes()), prov)
-            });
-            !entries.is_empty()
+            })
         });
     }
 }
@@ -678,7 +706,7 @@ impl KnownLoads {
 fn retain_readonly_atomic(
     atomic_write: Option<MemLoc>,
     (root, base): (MemRoot, MemBase),
-    entries: &mut Vec<(i64, Type, Value)>,
+    entries: &mut LoadEntries,
     prov: &Provenance,
 ) -> bool {
     let Some(w) = atomic_write else {
@@ -690,11 +718,8 @@ fn retain_readonly_atomic(
     match base_may_alias_at(w, root, base, prov, None) {
         Some(false) => true,
         Some(true) => false,
-        None => {
-            entries.retain(|&(off, t, _)| {
-                !may_alias(w, MemLoc::new(root, base, off, t.bytes()), prov)
-            });
-            !entries.is_empty()
-        }
+        None => entries.retain_non_empty(|off, t, _| {
+            !may_alias(w, MemLoc::new(root, base, off, t.bytes()), prov)
+        }),
     }
 }

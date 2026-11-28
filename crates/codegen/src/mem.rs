@@ -99,7 +99,7 @@ pub(crate) struct Provenance {
     frame_runtime: Vec<Option<RuntimeSymbol>>,
     pub ro_bytes: Vec<u32>,
     /// Values that are parameters of an entry block with no predecessors: addresses the caller made before this frame existed.
-    pub incoming: Vec<bool>,
+    incoming: Vec<Value>,
     pub affine: Vec<(Value, i64)>,
     pub spans: Vec<Option<(MemBase, i64, i64)>>,
     pub has_caller_loc: bool,
@@ -181,16 +181,18 @@ impl Provenance {
             }
         }
         let mut ro_bytes = vec![0_u32; func.types.len()];
-        let mut incoming = vec![false; func.types.len()];
+        let mut incoming = Vec::new();
         if let Some(entry) = cfg.entry {
             let fresh = cfg.pred_count(entry) == 0;
-            for (&param, abi) in func.blocks[entry.index()]
-                .params
-                .iter()
-                .zip(&func.signature.params)
-            {
+            let params = &func.blocks[entry.index()].params;
+            if fresh {
+                incoming.reserve(params.len().min(func.signature.params.len()));
+            }
+            for (&param, abi) in params.iter().zip(&func.signature.params) {
                 ro_bytes[param.index()] = abi.deref_bytes;
-                incoming[param.index()] = fresh;
+                if fresh {
+                    incoming.push(param);
+                }
             }
         }
         Self {
@@ -310,7 +312,7 @@ impl Provenance {
 
     /// Whether `base` is an address the caller passed in, which cannot point into this frame's slots.
     pub(crate) fn is_incoming(&self, base: MemBase) -> bool {
-        matches!(base, MemBase::Addr(v) if self.incoming.get(v.index()).copied().unwrap_or(false))
+        matches!(base, MemBase::Addr(v) if self.incoming.contains(&v))
     }
 
     pub(crate) fn slot_unescaped(&self, slot: StackSlot) -> bool {

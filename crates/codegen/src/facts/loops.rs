@@ -63,6 +63,17 @@ pub(super) struct Env {
     param_lo: Vec<(Block, Value, u64)>,
 }
 
+impl Env {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.sums.is_empty()
+            && self.orders.is_empty()
+            && self.ptrs.is_empty()
+            && self.rel_invs.is_empty()
+            && self.param_lo.is_empty()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ExtraPath {
     subs: Vec<SubBound>,
@@ -70,17 +81,17 @@ pub(super) struct ExtraPath {
 }
 
 fn op_is_const_val(ranges: &Ranges, path: &Path, v: Value, exact: u64) -> bool {
-    path.fact(ranges, v).exact() == Some(exact)
+    path.exact(ranges, v) == Some(exact)
 }
 
 fn edge_ule(func: &Function, ranges: &Ranges, path: &Path, ty: Type, a: Value, b: Value) -> bool {
     a == b
-        || path.fact(ranges, a).hi <= path.fact(ranges, b).lo
+        || path.bounds(ranges, a).1 <= path.bounds(ranges, b).0
         || path.decide_rel(func, ranges, IntCC::UnsignedLessThanOrEqual, ty, a, b) == Some(true)
 }
 
 fn edge_min_lo(ranges: &Ranges, env: &Env, cfg: &Cfg, path: &Path, block: Block, v: Value) -> u64 {
-    let mut lo = path.fact(ranges, v).lo;
+    let mut lo = path.bounds(ranges, v).0;
     for &(head, p, min_lo) in &env.param_lo {
         if p == v && cfg.dominates(head, block) {
             lo = lo.max(min_lo);

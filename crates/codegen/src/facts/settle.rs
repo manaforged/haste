@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::cfg::Cfg;
 use crate::ir::{Binary, Block, Function, Inst, InstData, IntCC, Op, Type, Value};
 
@@ -71,28 +73,24 @@ impl DomState {
                     progress |= self.record_alias(rec.res, if taken { t_val } else { f_val });
                     continue;
                 }
-                let opt_fact = path.fact(ranges, rec.res);
-                let (t_exact, f_exact) = (
-                    path.fact(ranges, t_val).exact(),
-                    path.fact(ranges, f_val).exact(),
-                );
-                if f_exact.is_some_and(|k| !opt_fact.admits(k)) {
+                let (t_exact, f_exact) = (path.exact(ranges, t_val), path.exact(ranges, f_val));
+                if f_exact.is_some_and(|k| !path.admits(ranges, rec.res, k)) {
                     progress |= self.record_alias(rec.res, t_val);
                     path.assume(func, ranges, cond, true);
                     if f_exact == Some(0) {
                         path.assume(func, ranges, t_val, true);
                     }
-                } else if t_exact.is_some_and(|k| !opt_fact.admits(k)) {
+                } else if t_exact.is_some_and(|k| !path.admits(ranges, rec.res, k)) {
                     progress |= self.record_alias(rec.res, f_val);
                     path.assume(func, ranges, cond, false);
                     if t_exact == Some(0) {
                         path.assume(func, ranges, f_val, true);
                     }
-                } else if let Some(k) = opt_fact.exact() {
-                    if f_exact == Some(k) && !path.fact(ranges, t_val).admits(k) {
+                } else if let Some(k) = path.exact(ranges, rec.res) {
+                    if f_exact == Some(k) && !path.admits(ranges, t_val, k) {
                         progress |= self.record_alias(rec.res, f_val);
                         path.assume(func, ranges, cond, false);
-                    } else if t_exact == Some(k) && !path.fact(ranges, f_val).admits(k) {
+                    } else if t_exact == Some(k) && !path.admits(ranges, f_val, k) {
                         progress |= self.record_alias(rec.res, t_val);
                         path.assume(func, ranges, cond, true);
                     }
@@ -137,11 +135,11 @@ fn join_incoming_rels(
         &Ranges,
         &[Vec<(Block, &[Value])>],
         &[bool],
-        &[Option<Path>],
+        &[Option<Rc<Path>>],
         &std::cell::OnceCell<Vec<Option<Block>>>,
     ),
     block: Block,
-    path: &mut Path,
+    path: &mut Rc<Path>,
 ) {
     if incoming.is_empty()
         || !complete[block.index()]
@@ -168,7 +166,10 @@ fn join_incoming_rels(
     let edge_paths: Vec<Path> = edges
         .iter()
         .map(|&(pred, _)| {
-            let mut p = exits[pred.index()].clone().unwrap_or_default();
+            let mut p = exits[pred.index()]
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
             if matches!(func.last(pred), Some(&Op::Brif(_, then, _, otherwise, _)) if then != otherwise)
             {
                 p.follow(func, ranges, pred, block);
@@ -219,7 +220,7 @@ fn join_incoming_rels(
                     })
                 });
                 if all_ok {
-                    path.push_rel_kind(kind, param, bound, ty);
+                    Rc::make_mut(path).push_rel_kind(kind, param, bound, ty);
                     break;
                 }
             }
@@ -295,21 +296,35 @@ pub(crate) fn settle(
                 {
                     for (&param, &arg) in func.blocks[block.index()].params.iter().zip(args) {
                         if func.ty(param).is_small_int() && param != arg {
-                            path.push_rel_kind(RelKind::Eq, param, arg, func.ty(param));
+                            Rc::make_mut(&mut path).push_rel_kind(
+                                RelKind::Eq,
+                                param,
+                                arg,
+                                func.ty(param),
+                            );
                         }
                     }
                 }
                 if matches!(func.last(pred), Some(&Op::Brif(_, then, _, otherwise, _)) if then != otherwise)
                 {
-                    path.follow(func, &ranges, pred, block);
-                    extra.follow(func, (&cfg, &ranges, &env, &path), pred, block);
-                    dom.propagate_selects(
-                        func,
-                        (&cfg, &ranges, &env, &mut path, &extra),
-                        &live.recs,
-                        block,
-                        &seen,
-                    );
+                    Rc::make_mut(&mut path).follow(func, &ranges, pred, block);
+                    if !env.is_empty() {
+                        Rc::make_mut(&mut extra).follow(
+                            func,
+                            (&cfg, &ranges, &env, &path),
+                            pred,
+                            block,
+                        );
+                    }
+                    if !live.recs.is_empty() {
+                        Rc::make_mut(&mut dom).propagate_selects(
+                            func,
+                            (&cfg, &ranges, &env, Rc::make_mut(&mut path), &extra),
+                            &live.recs,
+                            block,
+                            &seen,
+                        );
+                    }
                 }
             } else {
                 join_incoming_rels(
@@ -328,7 +343,7 @@ pub(crate) fn settle(
             }
             for inv in &env.rel_invs {
                 if inv.head == block {
-                    path.push_rel_kind(inv.kind, inv.param, inv.bound, inv.ty);
+                    Rc::make_mut(&mut path).push_rel_kind(inv.kind, inv.param, inv.bound, inv.ty);
                 }
             }
             for &inst in &func.blocks[block.index()].insts {
@@ -353,7 +368,7 @@ pub(crate) fn settle(
                     }
                 }
             }
-            exits.store(block, (path, extra, dom));
+            exits.store(func, block, (path, extra, dom));
         }
     }
     let settled = !compares.is_empty();
@@ -432,7 +447,7 @@ fn sub_cond_truth(
         &Op::Binary(Binary::Isub, ..) => truth(&sub_fact(func, ctx, cond)),
         &Op::Binary(Binary::Bxor, a, b) => {
             [(a, b), (b, a)].into_iter().find_map(|(inner, mask)| {
-                (path.fact(ranges, mask).exact() == Some(1) && path.fact(ranges, inner).hi <= 1)
+                (path.exact(ranges, mask) == Some(1) && path.bounds(ranges, inner).1 <= 1)
                     .then(|| sub_cond_truth(func, ctx, inner, depth + 1).map(|t| !t))
                     .flatten()
             })
@@ -447,9 +462,9 @@ fn settle_one(
         &Cfg,
         &Ranges,
         &Env,
-        &mut Path,
-        &mut ExtraPath,
-        &mut DomState,
+        &mut Rc<Path>,
+        &mut Rc<ExtraPath>,
+        &mut Rc<DomState>,
         &[SelectRec],
         Block,
         &[bool],
@@ -540,9 +555,9 @@ fn settle_ctrl(
         &Cfg,
         &Ranges,
         &Env,
-        &mut Path,
-        &mut ExtraPath,
-        &mut DomState,
+        &mut Rc<Path>,
+        &mut Rc<ExtraPath>,
+        &mut Rc<DomState>,
         &[SelectRec],
         Block,
         &[bool],
@@ -551,29 +566,46 @@ fn settle_ctrl(
     data: &InstData,
     decided: &mut Vec<(Inst, Option<bool>)>,
 ) {
-    let truth_of = |c, p: &Path| {
+    let truth_of = |c, p: &Path, ex: &ExtraPath| {
         cond_truth(func, ranges, p, c)
-            .or_else(|| extra.cond_truth(func, (cfg, ranges, env, p, block), c, 0))
-            .or_else(|| sub_cond_truth(func, (cfg, ranges, env, p, extra, block), c, 0))
+            .or_else(|| ex.cond_truth(func, (cfg, ranges, env, p, block), c, 0))
+            .or_else(|| sub_cond_truth(func, (cfg, ranges, env, p, ex, block), c, 0))
     };
     match (&data.op, data.result) {
         (&Op::Select(raw_cond, raw_t, raw_f), Some(result)) if func.ty(result).is_small_int() => {
-            if let Some(taken) = truth_of(dom.resolve(raw_cond), path) {
-                dom.record_alias(result, dom.resolve(if taken { raw_t } else { raw_f }));
+            if let Some(taken) = truth_of(dom.resolve(raw_cond), path, extra) {
+                let target = dom.resolve(if taken { raw_t } else { raw_f });
+                Rc::make_mut(dom).record_alias(result, target);
             }
         }
         (&Op::Trapz(raw_cond) | &Op::Assume(raw_cond), _) => {
             let condition = dom.resolve(raw_cond);
             let self_proved = matches!(data.op, Op::Assume(_)) && ranges.raised.contains(&raw_cond);
-            if !self_proved && truth_of(condition, path) == Some(true) {
+            if !self_proved && truth_of(condition, path, extra) == Some(true) {
                 decided.push((inst, None));
             }
-            path.assume(func, ranges, condition, true);
-            extra.assume(func, (cfg, ranges, env, path, block), condition, true, 0);
-            dom.propagate_selects(func, (cfg, ranges, env, path, extra), selects, block, seen);
+            Rc::make_mut(path).assume(func, ranges, condition, true);
+            if !env.is_empty() {
+                Rc::make_mut(extra).assume(
+                    func,
+                    (cfg, ranges, env, path, block),
+                    condition,
+                    true,
+                    0,
+                );
+            }
+            if !selects.is_empty() {
+                Rc::make_mut(dom).propagate_selects(
+                    func,
+                    (cfg, ranges, env, Rc::make_mut(path), extra),
+                    selects,
+                    block,
+                    seen,
+                );
+            }
         }
         (&Op::Brif(raw_cond, then, _, otherwise, _), _) if ranges.constant(raw_cond).is_none() => {
-            if let Some(taken) = truth_of(dom.resolve(raw_cond), path)
+            if let Some(taken) = truth_of(dom.resolve(raw_cond), path, extra)
                 .or_else(|| transfer::avoided(func, ranges, then, otherwise))
             {
                 decided.push((inst, Some(taken)));
@@ -584,8 +616,8 @@ fn settle_ctrl(
                 && func.ty(addr) == Type::I64
             {
                 let resolved = dom.resolve(addr);
-                if path.fact(ranges, resolved).lo == 0 {
-                    path.add(ranges, resolved, Fact::range(1, u64::MAX));
+                if path.bounds(ranges, resolved).0 == 0 {
+                    Rc::make_mut(path).add(ranges, resolved, Fact::range(1, u64::MAX));
                 }
             }
         }

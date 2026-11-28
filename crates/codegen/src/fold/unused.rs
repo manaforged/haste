@@ -41,35 +41,45 @@ fn removable_result(func: &Function, zeros: &[bool], data: &crate::ir::InstData)
 
 /// Drops pure instructions whose results nothing reads, in one backward pass that also frees the operands they read.
 pub(super) fn dead(func: &mut Function) -> bool {
-    let mut uses = func.use_counts();
     let zeros = func.thread_cell_zeros();
+    dead_with(func, &zeros)
+}
+
+pub(super) fn dead_with(func: &mut Function, zeros: &[bool]) -> bool {
+    let mut uses = func.use_counts();
     let mut keep = Vec::new();
     let mut dropped = false;
     for b in (0..func.blocks.len()).rev() {
         let len = func.blocks[b].insts.len();
-        keep.clear();
-        keep.resize(len, true);
+        let mut block_dropped = false;
         for at in (0..len).rev() {
             let data = &func.insts[func.blocks[b].insts[at].index()];
-            let dead = removable_result(func, &zeros, data)
-                .is_some_and(|result| uses[result.index()] == 0);
+            let dead =
+                removable_result(func, zeros, data).is_some_and(|result| uses[result.index()] == 0);
             if dead {
+                if !block_dropped {
+                    keep.clear();
+                    keep.resize(len, true);
+                    block_dropped = true;
+                }
                 keep[at] = false;
-                dropped = true;
                 data.op.for_operands(|value| uses[value.index()] -= 1);
             }
         }
-        let mut at = 0;
-        func.blocks[b].insts.retain(|_| {
-            at += 1;
-            keep[at - 1]
-        });
+        if block_dropped {
+            dropped = true;
+            let mut at = 0;
+            func.blocks[b].insts.retain(|_| {
+                at += 1;
+                keep[at - 1]
+            });
+        }
     }
     dropped
 }
 
 /// Drops each block parameter that nothing side-effecting or control-flow reads (including dead pure phi cycles), with its argument on every edge; parameters of `pinned` blocks stay.
-pub(super) fn run(func: &mut Function, pinned: &[bool]) -> bool {
+pub(super) fn run_with(func: &mut Function, pinned: &[bool], zeros: &[bool]) -> bool {
     if !func
         .blocks
         .iter()
@@ -79,7 +89,6 @@ pub(super) fn run(func: &mut Function, pinned: &[bool]) -> bool {
         return false;
     }
     let nvals = func.types.len();
-    let zeros = func.thread_cell_zeros();
     let mut def_inst: Vec<Option<crate::ir::Inst>> = vec![None; nvals];
     let mut param_id: Vec<u32> = vec![u32::MAX; nvals];
     let mut live = vec![false; nvals];
@@ -100,7 +109,7 @@ pub(super) fn run(func: &mut Function, pinned: &[bool]) -> bool {
         }
         for &inst in &data.insts {
             let idata = &func.insts[inst.index()];
-            if let Some(res) = removable_result(func, &zeros, idata) {
+            if let Some(res) = removable_result(func, zeros, idata) {
                 def_inst[res.index()] = Some(inst);
                 continue;
             }

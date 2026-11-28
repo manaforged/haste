@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use crate::ir::{Binary, Convert, Function, Op, Type, Value};
 
-use super::rel::{Path, Reached, Rel, RelKind, RevReach, UNSIGNED, kind_bit};
+use super::rel::{Path, Reached, Rel, RelKind, RevReach, UNSIGNED, kind_bit, val_bit};
 use super::transfer::{transfer, unwrapped, valid};
 use super::{Fact, Ranges};
 
@@ -19,7 +19,7 @@ pub(super) struct Uppers(RefCell<Bounded>);
 #[derive(Default)]
 struct Bounded {
     ty: Option<Type>,
-    any_add: bool,
+    add_mask: u128,
     values: Vec<(Value, bool, Option<Steps>)>,
 }
 
@@ -54,28 +54,41 @@ impl Bounded {
         func: &Function,
         ranges: &Ranges,
         rels: &[Rel],
+        mut mask: u64,
         ty: Type,
-    ) -> (&mut [(Value, bool, Option<Steps>)], bool) {
+    ) -> (&mut [(Value, bool, Option<Steps>)], u128) {
         if self.ty != Some(ty) {
             self.values.clear();
-            self.any_add = false;
-            for r in rels.iter().filter(|r| r.ty == ty) {
+            self.add_mask = 0;
+            let mut seen_mask = 0_u128;
+            while mask != 0 {
+                let r = rels[mask.trailing_zeros() as usize];
+                mask &= mask - 1;
+                if r.ty != ty {
+                    continue;
+                }
                 let ends = match r.kind {
                     RelKind::Ult | RelKind::Ule => [Some(r.lhs), None],
                     RelKind::Eq => [Some(r.lhs), Some(r.rhs)],
                     _ => [None, None],
                 };
                 for s in ends.into_iter().flatten() {
-                    if !self.values.iter().any(|&(seen, _, _)| seen == s) {
-                        let is_add = is_iadd(func, ranges, s);
-                        self.any_add |= is_add;
-                        self.values.push((s, is_add, None));
+                    let bit = val_bit(s);
+                    if seen_mask & bit != 0 && self.values.iter().any(|&(seen, _, _)| seen == s) {
+                        continue;
                     }
+                    seen_mask |= bit;
+                    let is_add = is_iadd(func, ranges, s);
+                    let idx = self.values.len();
+                    if is_add {
+                        self.add_mask |= 1_u128 << idx;
+                    }
+                    self.values.push((s, is_add, None));
                 }
             }
             self.ty = Some(ty);
         }
-        (&mut self.values, self.any_add)
+        (&mut self.values, self.add_mask)
     }
 }
 
@@ -90,8 +103,8 @@ impl Path {
     ) -> bool {
         self.has_no_wrap_add(base, c)
             || self
-                .fact(ranges, base)
-                .hi
+                .bounds(ranges, base)
+                .1
                 .checked_add(k)
                 .is_some_and(|hi| hi <= ty.unsigned_max())
     }
@@ -326,7 +339,7 @@ impl Path {
             };
             let Some((base, c_val, k)) = [(p, q), (q, p)]
                 .into_iter()
-                .find_map(|(b, c)| self.fact(ranges, c).exact().map(|k| (b, c, k)))
+                .find_map(|(b, c)| self.exact(ranges, c).map(|k| (b, c, k)))
             else {
                 break;
             };
@@ -381,12 +394,12 @@ impl Path {
     }
 
     fn min_reachable_hi(&self, ranges: &Ranges, ty: Type, start: Value) -> u64 {
-        let mut best = self.fact(ranges, start).hi;
+        let mut best = self.bounds(ranges, start).1;
         if !self.steps_from(ty, start, UNSIGNED) {
             return best;
         }
         self.walk(ty, start, UNSIGNED, |next, next_strict| {
-            let nhi = self.fact(ranges, next).hi;
+            let nhi = self.bounds(ranges, next).1;
             best = best.min(if next_strict {
                 nhi.saturating_sub(1)
             } else {
@@ -415,7 +428,7 @@ impl Path {
             && let Some(&Op::Binary(Binary::Iadd, p, q)) = ranges.op(func, x)
         {
             for (base, c_val) in [(p, q), (q, p)] {
-                if let Some(k) = self.fact(ranges, c_val).exact() {
+                if let Some(k) = self.exact(ranges, c_val) {
                     let base_hi = self.upper_bound(func, ranges, ty, base, depth + 1);
                     if let Some(sum) = base_hi.checked_add(k).filter(|&s| s <= max) {
                         hi = hi.min(sum);
@@ -426,7 +439,10 @@ impl Path {
             }
         }
         let mut from_x = None;
-        for &r in self.rels() {
+        let mut m = self.kind_mask(UNSIGNED);
+        while m != 0 {
+            let r = self.rels()[m.trailing_zeros() as usize];
+            m &= m - 1;
             if r.ty != ty {
                 continue;
             }
@@ -525,10 +541,16 @@ impl Path {
         a_forms: &[(Value, u64)],
         b_steps: &[(Value, u64)],
     ) -> bool {
-        for &a_form in a_forms {
-            let mut from_a = None;
+        let mut from_a: [Option<Reached>; CHAIN_STEPS + 1] = [None; CHAIN_STEPS + 1];
+        for (ai, &a_form) in a_forms.iter().enumerate() {
             if b_steps.iter().any(|&(b_base, k)| {
-                self.matches_upper_term(q, a_form, (q.b, b_base, k), RevReach::Weak, &mut from_a)
+                self.matches_upper_term(
+                    q,
+                    a_form,
+                    (q.b, b_base, k),
+                    RevReach::Weak,
+                    &mut from_a[ai],
+                )
             }) {
                 return true;
             }
@@ -538,49 +560,60 @@ impl Path {
         }
         let multi = a_forms.len() > 1;
         let mut uppers = self.uppers.0.borrow_mut();
-        let (values, any_add) = uppers.of(func, ranges, self.rels(), q.ty);
-        if !multi && !any_add {
+        let (values, add_mask) =
+            uppers.of(func, ranges, self.rels(), self.kind_mask(UNSIGNED), q.ty);
+        if !multi && add_mask == 0 {
             return false;
         }
         let rev = self.reached_into(q.ty, q.b, UNSIGNED);
         if rev.is_empty() && !multi {
             return false;
         }
-        for (s, s_is_add, steps) in values.iter_mut() {
-            let s = *s;
-            let s_is_add = *s_is_add;
+        let mut check_entry = |entry: &mut (Value, bool, Option<Steps>)| -> bool {
+            let (s, s_is_add) = (entry.0, entry.1);
             if !multi && (!s_is_add || s == q.b) {
-                continue;
+                return false;
             }
             let s_to_b = if s == q.b {
                 RevReach::Weak
             } else {
                 let r = rev.get(s);
                 match r {
-                    RevReach::No => continue,
-                    RevReach::Unknown if !self.reaches(q.ty, s, q.b, UNSIGNED, false) => continue,
+                    RevReach::No => return false,
+                    RevReach::Unknown if !self.reaches(q.ty, s, q.b, UNSIGNED, false) => {
+                        return false;
+                    }
                     _ => r,
                 }
             };
             if s_is_add && s != q.b {
-                steps.get_or_insert_with(|| self.non_wrap_iadd_chain(func, ranges, s, q.ty));
+                entry
+                    .2
+                    .get_or_insert_with(|| self.non_wrap_iadd_chain(func, ranges, s, q.ty));
             }
-            let st_slice: &[(Value, u64)] = match steps {
+            let st_slice: &[(Value, u64)] = match &entry.2 {
                 Some((st, slen)) if s_is_add && s != q.b => &st[..*slen],
                 _ => &[],
             };
-            let matches_s = a_forms.iter().any(|&a_form| {
-                let mut from_a = None;
-                (multi && self.matches_upper_term(q, a_form, (s, s, 0), s_to_b, &mut from_a))
+            a_forms.iter().enumerate().any(|(ai, &a_form)| {
+                (multi && self.matches_upper_term(q, a_form, (s, s, 0), s_to_b, &mut from_a[ai]))
                     || st_slice.iter().any(|&(s_base, k)| {
-                        self.matches_upper_term(q, a_form, (s, s_base, k), s_to_b, &mut from_a)
+                        self.matches_upper_term(q, a_form, (s, s_base, k), s_to_b, &mut from_a[ai])
                     })
-            });
-            if matches_s {
-                return true;
+            })
+        };
+        if !multi {
+            let mut m = add_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if check_entry(&mut values[idx]) {
+                    return true;
+                }
             }
+            return false;
         }
-        false
+        values.iter_mut().any(check_entry)
     }
 
     pub(super) fn proves_add_rel(

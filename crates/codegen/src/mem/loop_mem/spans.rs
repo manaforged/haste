@@ -318,8 +318,23 @@ pub(in crate::mem) fn compute_spans(
             let data = &func.insts[inst.index()];
             let Some(res) = data.result else { continue };
             let ty = func.ty(res);
-            ranges[res.index()] = eval_range(func, &data.op, ty, &ranges);
-            spans[res.index()] = eval_span(func, &data.op, ty, &ranges, (&spans, slots, symbols));
+            match data.op {
+                Op::Const(_) | Op::Icmp(..) | Op::Fcmp(..) | Op::Fits(..) => {
+                    ranges[res.index()] = eval_range(func, &data.op, ty, &ranges);
+                }
+                Op::StackAddr(..) | Op::Symbol(_) | Op::SlotAddr(_) => {
+                    spans[res.index()] =
+                        eval_span(func, &data.op, ty, &ranges, (&spans, slots, symbols));
+                }
+                Op::Convert(..) | Op::Select(..) | Op::Binary(..) => {
+                    ranges[res.index()] = eval_range(func, &data.op, ty, &ranges);
+                    if ty == Type::I64 {
+                        spans[res.index()] =
+                            eval_span(func, &data.op, ty, &ranges, (&spans, slots, symbols));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     spans

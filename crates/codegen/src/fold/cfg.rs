@@ -413,9 +413,10 @@ impl Fold {
             for param in &data.params {
                 if let (Some(value), false) =
                     (self.incoming[param.index()], self.mixed[param.index()])
-                    && self.subst[param.index()] == *param
+                    && self.is_unsubstituted(*param)
                 {
-                    (self.subst[param.index()], changed) = (value, true);
+                    self.set_subst(*param, value);
+                    changed = true;
                 }
             }
             if multi && data.params.len() > 1 {
@@ -429,12 +430,12 @@ impl Fold {
         let mut changed = false;
         for later in 1..params.len() {
             let twin = params[later];
-            if edges.is_empty() || self.subst[twin.index()] != twin {
+            if edges.is_empty() || !self.is_unsubstituted(twin) {
                 continue;
             }
             let same = |at: usize| {
                 let first = params[at];
-                self.subst[first.index()] == first
+                self.is_unsubstituted(first)
                     && func.ty(first) == func.ty(twin)
                     && edges
                         .iter()
@@ -449,7 +450,7 @@ impl Fold {
                         })
             };
             if let Some(at) = (0..later).find(|&at| same(at)) {
-                self.subst[twin.index()] = params[at];
+                self.set_subst(twin, params[at]);
                 changed = true;
             }
         }

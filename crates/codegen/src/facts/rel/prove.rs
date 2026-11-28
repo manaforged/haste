@@ -21,7 +21,7 @@ impl Path {
             return false;
         };
         if let Some(k) = ranges.constant(c)
-            && self.fact(ranges, base).lo >= k
+            && self.bounds(ranges, base).0 >= k
             && self.reaches(ty, base, b, UNSIGNED, strict && k == 0)
         {
             return true;
@@ -30,7 +30,7 @@ impl Path {
             return false;
         }
         if self.reaches(ty, c, base, UNSIGNED, false)
-            && self.reaches(ty, base, b, UNSIGNED, self.fact(ranges, c).lo == 0)
+            && self.reaches(ty, base, b, UNSIGNED, self.bounds(ranges, c).0 == 0)
         {
             return true;
         }
@@ -45,30 +45,36 @@ impl Path {
     }
 
     fn known_ne(&self, ty: Type, a: Value, b: Value) -> bool {
-        if self.rel_kinds & kind_bit(RelKind::Ne) == 0 {
+        let mut m = self.ne_mask();
+        if m == 0 {
             return false;
         }
         let (mut from_a, mut from_b) = (None, None);
-        self.rels
-            .iter()
-            .filter(|r| r.kind == RelKind::Ne && r.ty == ty)
-            .any(|r| {
-                let mut at_a = |target| {
-                    a == target
-                        || self.reaches_in(
-                            *from_a.get_or_insert_with(|| self.reached(ty, a, EQUAL)),
-                            target,
-                        )
-                };
-                let mut at_b = |target| {
-                    b == target
-                        || self.reaches_in(
-                            *from_b.get_or_insert_with(|| self.reached(ty, b, EQUAL)),
-                            target,
-                        )
-                };
-                (at_a(r.lhs) && at_b(r.rhs)) || (at_a(r.rhs) && at_b(r.lhs))
-            })
+        while m != 0 {
+            let r = self.rels[m.trailing_zeros() as usize];
+            m &= m - 1;
+            if r.ty != ty {
+                continue;
+            }
+            let mut at_a = |target| {
+                a == target
+                    || self.reaches_in(
+                        *from_a.get_or_insert_with(|| self.reached(ty, a, EQUAL)),
+                        target,
+                    )
+            };
+            let mut at_b = |target| {
+                b == target
+                    || self.reaches_in(
+                        *from_b.get_or_insert_with(|| self.reached(ty, b, EQUAL)),
+                        target,
+                    )
+            };
+            if (at_a(r.lhs) && at_b(r.rhs)) || (at_a(r.rhs) && at_b(r.lhs)) {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_strict_upper_expr(
@@ -180,7 +186,7 @@ impl Path {
                     || self.proves_add_rel(func, ranges, ty, a, b, true)
                     || self.proves_add_rel(func, ranges, ty, b, a, true)
                     || [(a, b), (b, a)].into_iter().any(|(sub, zero)| {
-                        self.fact(ranges, zero).exact() == Some(0)
+                        self.exact(ranges, zero) == Some(0)
                             && matches!(
                                 ranges.op(func, sub),
                                 Some(&Op::Binary(Binary::Isub, lhs, rhs))
@@ -379,13 +385,13 @@ fn cond_truth_depth(
         Some(&Op::Fits(op, signed, x, y)) => fits_truth(func, ranges, path, op, signed, x, y),
         Some(&Op::Binary(Binary::Bxor, a, b)) => {
             [(a, b), (b, a)].into_iter().find_map(|(inner, mask)| {
-                (path.fact(ranges, mask).exact() == Some(1) && path.fact(ranges, inner).hi <= 1)
+                (path.exact(ranges, mask) == Some(1) && path.bounds(ranges, inner).1 <= 1)
                     .then(|| cond_truth_depth(func, ranges, path, inner, depth + 1).map(|t| !t))
                     .flatten()
             })
         }
         Some(&Op::Binary(Binary::Band, a, b))
-            if path.fact(ranges, a).hi <= 1 && path.fact(ranges, b).hi <= 1 =>
+            if path.bounds(ranges, a).1 <= 1 && path.bounds(ranges, b).1 <= 1 =>
         {
             match (
                 cond_truth_depth(func, ranges, path, a, depth + 1),
@@ -427,8 +433,8 @@ fn cond_truth_depth(
         matches!(cc, IntCC::Equal | IntCC::NotEqual)
             .then(|| {
                 [(x, y), (y, x)].into_iter().find_map(|(expr, imm)| {
-                    let k = path.fact(ranges, imm).exact()?;
-                    ((k == 0 || k == 1) && path.fact(ranges, expr).hi <= 1)
+                    let k = path.exact(ranges, imm)?;
+                    ((k == 0 || k == 1) && path.bounds(ranges, expr).1 <= 1)
                         .then(|| {
                             cond_truth_depth(func, ranges, path, expr, depth + 1)
                                 .map(|t| (t == (k == 1)) ^ (cc == IntCC::NotEqual))
