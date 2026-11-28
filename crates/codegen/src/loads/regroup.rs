@@ -1,11 +1,17 @@
 use super::dom::clobbers_loc;
 use super::pack::pred_chain;
 use crate::cfg::Cfg;
-use crate::ir::{Binary, Block, Function, Inst, Op, Type, Value};
+use crate::ir::{Binary, Block, Function, Inst, Op, StackSlot, Type, Value};
 use crate::mem::{MemLoc, Provenance, may_alias};
 
-const MIN_PIECES: usize = 4;
+const MIN_PIECES: usize = 2;
 const MIN_BYTES: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Base {
+    Addr(Value),
+    Slot(StackSlot),
+}
 
 #[derive(Clone, Copy)]
 struct Piece {
@@ -16,8 +22,8 @@ struct Piece {
 }
 
 struct Run {
-    dst: Value,
-    src: Value,
+    dst: Base,
+    src: Base,
     delta: i64,
     pieces: Vec<Piece>,
 }
@@ -27,7 +33,7 @@ pub(super) fn run(func: &mut Function, prov: Option<&Provenance>) -> bool {
     if !func.blocks.iter().any(|b| {
         b.insts
             .iter()
-            .filter(|&&i| matches!(func.insts[i.index()].op, Op::Store(..)))
+            .filter(|&&i| matches!(func.insts[i.index()].op, Op::Store(..) | Op::StackStore(..)))
             .count()
             >= MIN_PIECES
     }) {
@@ -56,18 +62,10 @@ fn worth(func: &Function, defs: &[Option<Inst>]) -> bool {
 }
 
 fn defs(func: &Function) -> Vec<Option<Inst>> {
-    let n = func.types.len();
-    let (mut uses, mut defs) = (vec![0_u32; n], vec![None; n]);
+    let mut defs = vec![None; func.types.len()];
     for &inst in func.blocks.iter().flat_map(|b| &b.insts) {
-        let data = &func.insts[inst.index()];
-        data.op.for_operands(|v| uses[v.index()] += 1);
-        if let Some(res) = data.result {
+        if let Some(res) = func.insts[inst.index()].result {
             defs[res.index()] = Some(inst);
-        }
-    }
-    for (value, def) in defs.iter_mut().enumerate() {
-        if uses[value] != 1 {
-            *def = None;
         }
     }
     defs
@@ -76,13 +74,15 @@ fn defs(func: &Function) -> Vec<Option<Inst>> {
 /// Turns each run of stores that copy loaded fields from one base to the same offsets of another, together one contiguous span, back into one move.
 fn regroup(func: &mut Function, prov: &Provenance, cfg: &Cfg, defs: &[Option<Inst>]) -> bool {
     let mut changed = false;
+    let mut fresh_prov: Option<Provenance> = None;
     for index in 0..func.blocks.len() {
         if !cfg.reachable.get(index).copied().unwrap_or(false) {
             continue;
         }
         let chain = pred_chain(cfg, Block(index as u32));
-        while let Some(run) = find(func, prov, &chain, defs) {
+        while let Some(run) = find(func, fresh_prov.as_ref().unwrap_or(prov), &chain, defs) {
             apply(func, Block(index as u32), run);
+            fresh_prov = Some(Provenance::new(func, cfg));
             changed = true;
         }
     }
@@ -93,22 +93,19 @@ fn loaded_store(
     func: &Function,
     defs: &[Option<Inst>],
     inst: Inst,
-) -> Option<(Value, i64, Value, i64, u32, Inst)> {
-    let Op::Store(value, dst, off) = func.insts[inst.index()].op else {
-        return None;
+) -> Option<(Base, i64, Base, i64, u32, Inst)> {
+    let (value, dst, off) = match func.insts[inst.index()].op {
+        Op::Store(value, dst, off) => (value, Base::Addr(dst), i64::from(off)),
+        Op::StackStore(value, slot, off) => (value, Base::Slot(slot), i64::from(off)),
+        _ => return None,
     };
     let load = defs.get(value.index()).copied().flatten()?;
-    let Op::Load(src, src_off) = func.insts[load.index()].op else {
-        return None;
+    let (src, src_off) = match func.insts[load.index()].op {
+        Op::Load(src, src_off) => (Base::Addr(src), i64::from(src_off)),
+        Op::StackLoad(slot, src_off) => (Base::Slot(slot), i64::from(src_off)),
+        _ => return None,
     };
-    Some((
-        dst,
-        i64::from(off),
-        src,
-        i64::from(src_off),
-        func.ty(value).bytes(),
-        load,
-    ))
+    Some((dst, off, src, src_off, func.ty(value).bytes(), load))
 }
 
 fn find(func: &Function, prov: &Provenance, chain: &[Block], defs: &[Option<Inst>]) -> Option<Run> {
@@ -141,7 +138,7 @@ fn find(func: &Function, prov: &Provenance, chain: &[Block], defs: &[Option<Inst
             continue;
         }
         let op = &func.insts[inst.index()].op;
-        if !(op.is_speculable() || matches!(op, Op::Load(..))) {
+        if !(op.is_speculable() || matches!(op, Op::Load(..) | Op::StackLoad(..))) {
             if let Some(done) = run.take().filter(|done| valid(func, prov, chain, done)) {
                 return Some(done);
             }
@@ -164,6 +161,20 @@ fn span(run: &Run) -> Option<(i64, u32)> {
     u32::try_from(end - lo).ok().map(|bytes| (lo, bytes))
 }
 
+fn base_loc(prov: &Provenance, base: Base, off: i64, bytes: u32) -> MemLoc {
+    match base {
+        Base::Addr(addr) => prov.loc(addr, off, bytes),
+        Base::Slot(slot) => MemLoc::slot(slot, off, bytes),
+    }
+}
+
+fn slot_off_ok(base: Base, off: i64) -> bool {
+    match base {
+        Base::Addr(_) => true,
+        Base::Slot(_) => i32::try_from(off).is_ok(),
+    }
+}
+
 fn valid(func: &Function, prov: &Provenance, chain: &[Block], run: &Run) -> bool {
     if run.pieces.len() < MIN_PIECES {
         return false;
@@ -173,8 +184,12 @@ fn valid(func: &Function, prov: &Provenance, chain: &[Block], run: &Run) -> bool
     else {
         return false;
     };
-    let dst = prov.loc(run.dst, lo, bytes);
-    let src = prov.loc(run.src, lo + run.delta, bytes);
+    let src_lo = lo + run.delta;
+    if !slot_off_ok(run.dst, lo) || !slot_off_ok(run.src, src_lo) {
+        return false;
+    }
+    let dst = base_loc(prov, run.dst, lo, bytes);
+    let src = base_loc(prov, run.src, src_lo, bytes);
     if may_alias(dst, src, prov) {
         return false;
     }
@@ -187,6 +202,13 @@ fn valid(func: &Function, prov: &Provenance, chain: &[Block], run: &Run) -> bool
             Op::Load(addr, off) => func.insts[inst.index()].result.is_some_and(|value| {
                 may_alias(
                     prov.loc(addr, i64::from(off), func.ty(value).bytes()),
+                    dst,
+                    prov,
+                )
+            }),
+            Op::StackLoad(slot, off) => func.insts[inst.index()].result.is_some_and(|value| {
+                may_alias(
+                    MemLoc::slot(slot, i64::from(off), func.ty(value).bytes()),
                     dst,
                     prov,
                 )
@@ -260,13 +282,22 @@ fn apply(func: &mut Function, block: Block, run: Run) {
     *insts = kept;
 }
 
-fn offset(func: &mut Function, added: &mut Vec<Inst>, base: Value, off: i64) -> Value {
-    if off == 0 {
-        return base;
+fn offset(func: &mut Function, added: &mut Vec<Inst>, base: Base, off: i64) -> Value {
+    match base {
+        Base::Addr(base) => {
+            if off == 0 {
+                return base;
+            }
+            let imm = func.value(Type::I64);
+            added.push(func.add(Op::Const(off), Some(imm)));
+            let sum = func.value(Type::I64);
+            added.push(func.add(Op::Binary(Binary::Iadd, base, imm), Some(sum)));
+            sum
+        }
+        Base::Slot(slot) => {
+            let addr = func.value(Type::I64);
+            added.push(func.add(Op::StackAddr(slot, off as i32), Some(addr)));
+            addr
+        }
     }
-    let imm = func.value(Type::I64);
-    added.push(func.add(Op::Const(off), Some(imm)));
-    let sum = func.value(Type::I64);
-    added.push(func.add(Op::Binary(Binary::Iadd, base, imm), Some(sum)));
-    sum
 }

@@ -9,10 +9,16 @@ const MAX_REGION: usize = 1024;
 const WIDE_GROUP: usize = 8;
 
 /// A load that may move: its position in its block, its address, offset and result.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LoadBase {
+    Addr(Value),
+    Slot(StackSlot),
+}
+
 #[derive(Clone, Copy)]
 struct Candidate {
     pos: usize,
-    addr: Value,
+    base: LoadBase,
     offset: i32,
     result: Value,
 }
@@ -40,7 +46,7 @@ fn load_user_blocks(func: &Function) -> Option<Vec<Vec<Block>>> {
     for data in &func.blocks {
         for &inst in &data.insts {
             let inst_data = &func.insts[inst.index()];
-            if matches!(inst_data.op, Op::Load(..))
+            if matches!(inst_data.op, Op::Load(..) | Op::StackLoad(..))
                 && let Some(res) = inst_data.result
             {
                 is_load[res.index()] = true;
@@ -74,14 +80,16 @@ fn candidates(func: &Function, users: &[Vec<Block>], block: Block) -> Vec<Candid
         .enumerate()
         .filter_map(|(pos, inst)| {
             let data = &func.insts[inst.index()];
-            let Op::Load(addr, offset) = data.op else {
-                return None;
+            let (base, offset) = match data.op {
+                Op::Load(addr, offset) => (LoadBase::Addr(addr), offset),
+                Op::StackLoad(slot, offset) => (LoadBase::Slot(slot), offset),
+                _ => return None,
             };
             let result = data.result?;
             let blocks = users.get(result.index())?;
             (!blocks.is_empty() && !blocks.contains(&block)).then_some(Candidate {
                 pos,
-                addr,
+                base,
                 offset,
                 result,
             })
@@ -97,12 +105,12 @@ fn sink_block(
     block: Block,
 ) -> bool {
     let found = candidates(func, users, block);
-    let mut addrs: Vec<Value> = found.iter().map(|c| c.addr).collect();
-    addrs.sort_unstable();
-    addrs.dedup();
+    let mut bases: Vec<LoadBase> = found.iter().map(|c| c.base).collect();
+    bases.sort_unstable();
+    bases.dedup();
     let mut moved: Vec<Inst> = Vec::new();
-    for addr in addrs {
-        let group: Vec<Candidate> = found.iter().copied().filter(|c| c.addr == addr).collect();
+    for base in bases {
+        let group: Vec<Candidate> = found.iter().copied().filter(|c| c.base == base).collect();
         let Some(loc) = span(func, prov, &group) else {
             continue;
         };
@@ -165,7 +173,11 @@ fn span(func: &Function, prov: &Provenance, group: &[Candidate]) -> Option<MemLo
         .iter()
         .map(|c| i64::from(c.offset) + i64::from(func.ty(c.result).bytes()))
         .max()?;
-    Some(prov.loc(group[0].addr, lo, u32::try_from(hi - lo).ok()?))
+    let bytes = u32::try_from(hi - lo).ok()?;
+    Some(match group[0].base {
+        LoadBase::Addr(addr) => prov.loc(addr, lo, bytes),
+        LoadBase::Slot(slot) => MemLoc::slot(slot, lo, bytes),
+    })
 }
 
 /// For each block `from` dominates that every path from `from` reaches without passing an instruction that may write `loc`, the position of its first such instruction, or `usize::MAX`.
@@ -286,7 +298,11 @@ fn clone_into(func: &mut Function, target: Block, load: Candidate, shared: Optio
             .map_operands(|v| if v == load.result { value } else { v });
     }
     if shared.is_none() {
-        let inst = func.add(Op::Load(load.addr, load.offset), Some(value));
+        let op = match load.base {
+            LoadBase::Addr(addr) => Op::Load(addr, load.offset),
+            LoadBase::Slot(slot) => Op::StackLoad(slot, load.offset),
+        };
+        let inst = func.add(op, Some(value));
         func.blocks[target.index()].insts.insert(pos, inst);
     }
     value

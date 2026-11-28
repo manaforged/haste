@@ -707,3 +707,59 @@ fn slp_gather_rejects_late_const_lane_after_plan_at() {
     let _ = crate::slp::run(&mut func);
     verify::verify(&func, &target).expect("slp must not emit Gather use-before-def");
 }
+
+#[test]
+fn regroup_refreshes_provenance_after_slot_move_overwrite() {
+    let mut sig = Signature::new(CallConv::Internal);
+    sig.returns.push(AbiParam::new(Type::I64));
+    let mut slots = [crate::ir::StackSlot(0); 3];
+    let mut func = build_fn(sig, |b, _| {
+        let slot_a = b.create_stack_slot(16, 8);
+        let slot_b = b.create_stack_slot(16, 8);
+        let slot_c = b.create_stack_slot(16, 8);
+        slots = [slot_a, slot_b, slot_c];
+
+        let v0 = b.ins().stack_load(Type::I64, slot_a, 0);
+        let v1 = b.ins().stack_load(Type::I64, slot_a, 8);
+        let b0 = b.ins().stack_load(Type::I64, slot_b, 0);
+        let b1 = b.ins().stack_load(Type::I64, slot_b, 8);
+        b.ins().stack_store(b0, slot_a, 0);
+        b.ins().stack_store(b1, slot_a, 8);
+        b.ins().stack_store(v0, slot_c, 0);
+        b.ins().stack_store(v1, slot_c, 8);
+        let r0 = b.ins().stack_load(Type::I64, slot_c, 0);
+        let r1 = b.ins().stack_load(Type::I64, slot_c, 8);
+        let sum = b.ins().iadd(r0, r1);
+        b.ins().return_(&[sum]);
+    });
+    let [slot_a, slot_b, slot_c] = slots;
+    let target = full_x64();
+    assert!(crate::loads::run_regroup(&mut func));
+    verify::verify(&func, &target).expect("valid IR after regroup");
+    let slot_of = |v: crate::ir::Value| {
+        func.insts.iter().find_map(|d| match d.op {
+            Op::StackAddr(s, _) if d.result == Some(v) => Some(s),
+            _ => None,
+        })
+    };
+    let mut saw_b_to_a = false;
+    let mut saw_a_to_c = false;
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::Move(dst, src, _) = func.insts[inst.index()].op {
+            if slot_of(dst) == Some(slot_a) && slot_of(src) == Some(slot_b) {
+                saw_b_to_a = true;
+            }
+            if slot_of(dst) == Some(slot_c) && slot_of(src) == Some(slot_a) {
+                saw_a_to_c = true;
+            }
+        }
+    }
+    assert!(
+        saw_b_to_a,
+        "expected first run to regroup slot_b -> slot_a: {func}"
+    );
+    assert!(
+        !saw_a_to_c,
+        "regroup must not rewrite slot_c copy to read overwritten slot_a: {func}"
+    );
+}
