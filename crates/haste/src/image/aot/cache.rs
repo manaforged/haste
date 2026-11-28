@@ -1,4 +1,5 @@
 mod codec;
+mod config;
 mod inline;
 mod plan;
 mod relocs;
@@ -6,13 +7,16 @@ mod stamps;
 mod tables;
 mod view;
 
+#[cfg(test)]
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use rustc_hash::{FxHashMap as HashMap, FxHasher};
+use rustc_hash::FxHashMap as HashMap;
+#[cfg(test)]
+use rustc_hash::FxHasher;
 
 use crate::graph::store::home;
 use crate::image::Image;
@@ -20,9 +24,9 @@ use crate::image::aot::{AotCode, AotFn, AotState};
 use crate::image::stencil::DictConfig;
 use crate::lower::stencil::InlineTemplate;
 use crate::lower::{FootprintId, RelocPlan, Slots, SymbolSource};
+#[cfg(test)]
 use crate::names::ItemRef;
 use crate::outline::Outline;
-use crate::outline::tree::Profile;
 use crate::sema::Context;
 use crate::sema::reach::Reached;
 use crate::sema::summary::codec::Cursor;
@@ -35,6 +39,7 @@ use codec::{
     parse_bundle_header, prune_stale_bundles, read_u32_le, read_u64_le, stable_entry_item_key,
     stable_substs_hash, touched_stamps_digest, write_bundle,
 };
+use config::AotConfigKey;
 pub(crate) use inline::InlineCacheHit;
 use inline::{InlCache, inline_bundle_path};
 #[cfg(test)]
@@ -48,7 +53,7 @@ use tables::{BundleEncoder, SharedTables, decode_symbol_list, read_code_span};
 use view::BundleView;
 
 const CACHE_MAGIC: [u8; 8] = *b"HSTAOT03";
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 6;
 const HEADER_LEN: usize = 112;
 const RECORD_LEN: usize = 24;
 const MAX_BUNDLES: usize = 16;
@@ -68,67 +73,6 @@ fn cache_dir() -> PathBuf {
 
 fn bundle_path(bundle_key: u64) -> PathBuf {
     cache_dir().join(format!("{bundle_key:016x}.aot"))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AotConfigKey {
-    target_hash: u64,
-    triple_hash: u64,
-    flags_bits: u64,
-    global_alloc_stamp: u64,
-    dict_cfg: (usize, usize),
-    config_digest: u64,
-}
-
-impl AotConfigKey {
-    fn compute(
-        outline: &Outline,
-        stamps: &Stamps,
-        unwind_enabled: bool,
-        global_alloc: Option<ItemRef>,
-        dict: DictConfig,
-    ) -> Self {
-        let target = crate::host_target().direct_calls(true);
-        let t_hash = target_hash(&target);
-        let triple_hash = hash_str(target.triple);
-        let release = crate::profile() == Profile::Release;
-        let x64_baseline = crate::with_cfg(|c| c.x64_baseline);
-        let allow_inline = release;
-        let low_entries = true;
-        let flags_bits = u64::from(target.wide_vectors())
-            | (u64::from(release) << 1)
-            | (u64::from(unwind_enabled) << 2)
-            | (u64::from(global_alloc.is_some()) << 3)
-            | (u64::from(low_entries) << 4)
-            | (u64::from(allow_inline) << 5)
-            | (u64::from(x64_baseline) << 6);
-        let global_alloc_stamp = global_alloc
-            .and_then(|item| {
-                let k = stable_entry_item_key(outline, stamps, item)?;
-                let mut h = FxHasher::default();
-                k.hash(&mut h);
-                stamps.iface(item.krate).hash(&mut h);
-                Some(h.finish())
-            })
-            .unwrap_or(0);
-        let dict_cfg = (dict.min_bytes, dict.min_fanout);
-        let mut h = FxHasher::default();
-        CACHE_MAGIC.hash(&mut h);
-        CACHE_VERSION.hash(&mut h);
-        t_hash.hash(&mut h);
-        triple_hash.hash(&mut h);
-        flags_bits.hash(&mut h);
-        global_alloc_stamp.hash(&mut h);
-        dict_cfg.hash(&mut h);
-        Self {
-            target_hash: t_hash,
-            triple_hash,
-            flags_bits,
-            global_alloc_stamp,
-            dict_cfg,
-            config_digest: h.finish(),
-        }
-    }
 }
 
 #[derive(Default)]
