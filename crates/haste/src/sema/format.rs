@@ -168,21 +168,21 @@ fn write_call(
         out.copy_range(call.src, from, to);
         out.lexed("),");
     }
-    out.lexed(") { args => unsafe {");
+    out.lexed(") { __haste_format_args => unsafe {");
     crate_path(out, krate, "::fmt::Arguments::new");
     out.lexed(&format!("({}, &[", byte_string(bytes)));
     for &(constructor, at) in values {
         crate_path(
             out,
             krate,
-            &format!("::fmt::rt::Argument::{constructor}(args.{at}),"),
+            &format!("::fmt::rt::Argument::{constructor}(__haste_format_args.{at}),"),
         );
     }
     for &at in counts {
         crate_path(
             out,
             krate,
-            &format!("::fmt::rt::Argument::from_usize(args.{at}),"),
+            &format!("::fmt::rt::Argument::from_usize(__haste_format_args.{at}),"),
         );
     }
     out.lexed("]) } }");

@@ -568,17 +568,20 @@ fn apply(
     let parsed = crate::sync::parallel_map(to_parse, |(path, output)| {
         output.and_then(|text| Source::parse(path, text).map_err(|error| format!("{error:#}")))
     });
-    let (mut by_crate, mut stale): (HashMap<usize, Vec<(usize, Source, String)>>, Vec<usize>) =
-        (HashMap::default(), Vec::new());
+    let (mut by_crate, mut stale): (
+        HashMap<usize, Vec<(usize, Source, String, u64)>>,
+        Vec<usize>,
+    ) = (HashMap::default(), Vec::new());
     for (call, parsed) in bound.iter().zip(parsed) {
         let name = macro_name(outline, call.run);
+        let origin = site_origin(&call.site);
         match parsed {
-            Ok(source) => {
-                by_crate
-                    .entry(call.krate)
-                    .or_default()
-                    .push((call.site.module(), source, name))
-            }
+            Ok(source) => by_crate.entry(call.krate).or_default().push((
+                call.site.module(),
+                source,
+                name,
+                origin,
+            )),
             Err(error) => {
                 outline.crates[call.krate]
                     .errors
@@ -598,6 +601,18 @@ fn apply(
     stale.dedup();
     stale.into_iter().for_each(|krate| names.reset(krate));
     Ok(())
+}
+
+fn site_origin(site: &Site) -> u64 {
+    match site {
+        Site::Bang(call) => crate::outline::build::proc_origin(&call.file, 6, call.at, 0),
+        Site::Derive(held) => {
+            crate::outline::build::proc_origin(&held.file, 7, held.at, held.path.0)
+        }
+        Site::Attribute(held) => {
+            crate::outline::build::proc_origin(&held.file, 8, held.at, held.path.0)
+        }
+    }
 }
 
 fn site_path(site: &Site) -> std::path::PathBuf {

@@ -387,12 +387,14 @@ impl Outline {
     pub fn insert(
         &mut self,
         krate: usize,
-        outputs: Vec<(usize, source::Source, String)>,
+        outputs: Vec<(usize, source::Source, String, u64)>,
     ) -> Result<()> {
         self.with_loader(krate, |loader| {
             outputs
                 .into_iter()
-                .try_for_each(|(module, source, name)| loader.insert(module, source, &name))
+                .try_for_each(|(module, source, name, origin)| {
+                    loader.insert(module, source, &name, origin)
+                })
         })
     }
 
@@ -406,13 +408,80 @@ impl Outline {
         else {
             return;
         };
-        holder.consumed.insert((index as u32, at));
+        let file_u32 = index as u32;
+        holder.consumed.insert((file_u32, at));
+        if let Some(target) = file.items.items.get(at as usize) {
+            let end = target.end;
+            for (i, item) in file.items.items.iter().enumerate().skip(at as usize + 1) {
+                if item.start >= end {
+                    break;
+                }
+                if item
+                    .parent
+                    .is_some_and(|p| holder.consumed.contains(&(file_u32, p)))
+                {
+                    holder.consumed.insert((file_u32, i as u32));
+                }
+            }
+        }
+        let derive_origin = build::child_origin(file, 1, at);
+        for (fidx, f) in holder.files.iter().enumerate() {
+            if f.expand_origin == derive_origin {
+                for i in 0..f.items.items.len() {
+                    holder.consumed.insert((fidx as u32, i as u32));
+                }
+            }
+        }
+        let consumed = &holder.consumed;
+        let mut impl_map = Vec::with_capacity(holder.impls.len());
+        let mut next_impl = 0usize;
+        holder.impls.retain(|block| {
+            if consumed.contains(&(block.file as u32, block.at)) {
+                impl_map.push(None);
+                false
+            } else {
+                impl_map.push(Some(next_impl));
+                next_impl += 1;
+                true
+            }
+        });
+        let mut trait_map = Vec::with_capacity(holder.traits.len());
+        let mut next_trait = 0usize;
+        holder.traits.retain(|block| {
+            if consumed.contains(&(block.file as u32, block.at)) {
+                trait_map.push(None);
+                false
+            } else {
+                trait_map.push(Some(next_trait));
+                next_trait += 1;
+                true
+            }
+        });
+        holder.members.retain_mut(|(block, _)| match block {
+            tree::MemberBlock::Impl(i) => match impl_map.get(*i).copied().flatten() {
+                Some(mapped) => {
+                    *i = mapped;
+                    true
+                }
+                None => false,
+            },
+            tree::MemberBlock::Trait(i) => match trait_map.get(*i).copied().flatten() {
+                Some(mapped) => {
+                    *i = mapped;
+                    true
+                }
+                None => false,
+            },
+        });
         holder
-            .impls
-            .retain(|block| (block.file, block.at) != (index, at));
-        holder
-            .traits
-            .retain(|block| (block.file, block.at) != (index, at));
+            .impl_bodies
+            .retain(|&(f, i)| !consumed.contains(&(f as u32, i)));
+        holder.derived.retain(|held| {
+            !(Arc::ptr_eq(&held.file, file) && consumed.contains(&(file_u32, held.at)))
+        });
+        holder.attributed.retain(|held| {
+            !(Arc::ptr_eq(&held.file, file) && consumed.contains(&(file_u32, held.at)))
+        });
     }
 
     /// The crates that depend on crate `krate`, directly or through others, with `krate` itself.

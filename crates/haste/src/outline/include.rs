@@ -63,7 +63,7 @@ pub(super) fn resolve_macro_includes(
             }
             match Source::read(&full) {
                 Ok(src) => Loader::new(krate, cache, others, deps, holder)
-                    .insert(module, src, "include")?,
+                    .insert(module, src, "include", 0)?,
                 Err(err) => holder.errors.push(format!("include!: {err:#}")),
             }
         }

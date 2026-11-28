@@ -36,6 +36,11 @@ impl<'a> Infer<'_, 'a> {
             Expr::Call(callee, args) => self.const_call(arena, (callee, args), want),
             Expr::Path(path) => self.const_name(arena, (expr, path), want),
             Expr::TupleField(base, index) => self.const_tuple_field(arena, base, index, want),
+            Expr::Index(base, index) => {
+                let (idx, _) = self.const_typed(arena, index, USIZE)?;
+                self.const_elem(arena, base, ElemPos::At(idx as usize), want)?
+                    .ok_or_else(|| const_arithmetic_error("index out of bounds in a constant"))
+            }
             Expr::Method {
                 receiver,
                 name,
@@ -219,6 +224,15 @@ impl<'a> Infer<'_, 'a> {
         want: Option<Int>,
     ) -> Result<(u128, Option<Int>)> {
         let text = crate::names::plain(self.src.text(name));
+        if matches!(text, "unwrap" | "expect") {
+            let expected = usize::from(text == "expect");
+            if arena.list(params).len() != expected {
+                bail!("`{text}` takes {expected} arguments");
+            }
+            return self.const_option(arena, receiver, want)?.ok_or_else(|| {
+                const_arithmetic_error("called `Option::unwrap()` on a `None` value")
+            });
+        }
         let Some(&(_, method)) = CONST_METHODS.iter().find(|(known, _)| *known == text) else {
             bail!("the method `{text}` is not evaluated in constants yet");
         };
@@ -246,6 +260,9 @@ impl<'a> Infer<'_, 'a> {
         inner: ExprId,
         want: Option<Int>,
     ) -> Result<(u128, Option<Int>)> {
+        if op == UnOp::Deref {
+            return self.const_deref(arena, inner, want);
+        }
         let (value, ty) = self.const_eval(arena, inner, want)?;
         let value = match op {
             UnOp::Neg => {
@@ -586,4 +603,170 @@ impl<'a> Infer<'_, 'a> {
             infer.const_len(body, root)
         })
     }
+
+    fn const_deref(
+        &mut self,
+        arena: &Body,
+        expr: ExprId,
+        want: Option<Int>,
+    ) -> Result<(u128, Option<Int>)> {
+        match *arena.expr(expr) {
+            Expr::Paren(inner) => self.const_deref(arena, inner, want),
+            Expr::Block {
+                stmts,
+                tail: Some(tail),
+                ..
+            } if arena.list(stmts).is_empty() => self.const_deref(arena, tail, want),
+            Expr::Ref { expr: inner, .. } => self.const_eval(arena, inner, want),
+            Expr::Method {
+                receiver,
+                name,
+                args: None,
+                params,
+            } if matches!(
+                crate::names::plain(self.src.text(name)),
+                "unwrap" | "expect"
+            ) =>
+            {
+                self.const_method(arena, (receiver, name, params), want)
+            }
+            _ => bail!("a dereference in a constant"),
+        }
+    }
+
+    fn const_option(
+        &mut self,
+        arena: &Body,
+        expr: ExprId,
+        want: Option<Int>,
+    ) -> Result<Option<(u128, Option<Int>)>> {
+        match *arena.expr(expr) {
+            Expr::Paren(inner) => self.const_option(arena, inner, want),
+            Expr::Block {
+                stmts,
+                tail: Some(tail),
+                ..
+            } if arena.list(stmts).is_empty() => self.const_option(arena, tail, want),
+            Expr::Method {
+                receiver,
+                name,
+                args: None,
+                params,
+            } => {
+                let text = crate::names::plain(self.src.text(name));
+                let list = arena.list(params);
+                match (text, list) {
+                    ("copied" | "cloned", []) => self.const_option(arena, receiver, want),
+                    ("first", []) => self.const_elem(arena, receiver, ElemPos::First, want),
+                    ("last", []) => self.const_elem(arena, receiver, ElemPos::Last, want),
+                    ("get", &[idx]) => {
+                        let (at, _) = self.const_typed(arena, ExprId(idx), USIZE)?;
+                        self.const_elem(arena, receiver, ElemPos::At(at as usize), want)
+                    }
+                    _ => bail!("the method `{text}` is not evaluated in constants yet"),
+                }
+            }
+            Expr::Call(callee, args) => {
+                let Expr::Path(path) = *arena.expr(callee) else {
+                    bail!("constant option call is not evaluated yet");
+                };
+                match (self.core_option_variant(arena, path), arena.list(args)) {
+                    (Some(OptionVariant::Some), &[arg]) => {
+                        Ok(Some(self.const_eval(arena, ExprId(arg), want)?))
+                    }
+                    _ => bail!("constant option call is not evaluated yet"),
+                }
+            }
+            Expr::Path(path) => {
+                if self.core_option_variant(arena, path) == Some(OptionVariant::None) {
+                    Ok(None)
+                } else {
+                    bail!("constant option path is not evaluated yet")
+                }
+            }
+            _ => bail!("constant option expression is not evaluated yet"),
+        }
+    }
+
+    fn core_option_variant(&mut self, arena: &Body, path: PathId) -> Option<OptionVariant> {
+        if arena.path(path).qself.is_some() {
+            return None;
+        }
+        let (segments, absolute, dollar) = self.segments(arena, path);
+        let Def::Variant(item, index) = self.value_def(&segments, absolute, dollar).ok()? else {
+            return None;
+        };
+        if !self.cx.outline.is_sysroot(item.krate) || self.cx.name(item) != "Option" {
+            return None;
+        }
+        let def = self.cx.adt_def(item).ok()?;
+        let src = self.cx.item(item).0;
+        let variant = def.variants.get(index as usize)?;
+        match crate::names::plain(src.text(variant.name)) {
+            "Some" => Some(OptionVariant::Some),
+            "None" => Some(OptionVariant::None),
+            _ => None,
+        }
+    }
+
+    fn const_elem(
+        &mut self,
+        arena: &Body,
+        expr: ExprId,
+        pos: ElemPos,
+        want: Option<Int>,
+    ) -> Result<Option<(u128, Option<Int>)>> {
+        match *arena.expr(expr) {
+            Expr::Paren(inner) | Expr::Ref { expr: inner, .. } => {
+                self.const_elem(arena, inner, pos, want)
+            }
+            Expr::Block {
+                stmts,
+                tail: Some(tail),
+                ..
+            } if arena.list(stmts).is_empty() => self.const_elem(arena, tail, pos, want),
+            Expr::Array(items) => {
+                let list = arena.list(items);
+                let picked = match pos {
+                    ElemPos::First => list.first(),
+                    ElemPos::Last => list.last(),
+                    ElemPos::At(i) => list.get(i),
+                };
+                match picked {
+                    Some(&elem) => Ok(Some(self.const_eval(arena, ExprId(elem), want)?)),
+                    None => Ok(None),
+                }
+            }
+            Expr::Repeat(elem, count) => {
+                let (len, _) = self.const_typed(arena, count, USIZE)?;
+                let in_bounds = match pos {
+                    ElemPos::First | ElemPos::Last => len > 0,
+                    ElemPos::At(i) => (i as u128) < len,
+                };
+                if in_bounds {
+                    Ok(Some(self.const_eval(arena, elem, want)?))
+                } else {
+                    Ok(None)
+                }
+            }
+            Expr::Macro { path, open } => {
+                let (output, inner, root) = self.macro_expr(arena, (path, open))?;
+                self.in_source(output, |infer| infer.const_elem(&inner, root, pos, want))
+            }
+            ref other => bail!("indexing {other:?} in a constant is not evaluated yet"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionVariant {
+    Some,
+    None,
+}
+
+#[derive(Clone, Copy)]
+enum ElemPos {
+    First,
+    Last,
+    At(usize),
 }
