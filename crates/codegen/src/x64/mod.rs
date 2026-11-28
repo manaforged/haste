@@ -182,6 +182,7 @@ pub(in crate::x64) fn compile_with_features(
         let n = func.types.len();
         (vec![false; n], vec![false; n], vec![false; n])
     };
+    let align_loops = plan_loop_aligns(func, &order, full);
     let last_block = order.last().copied();
     let emit = Emit {
         func,
@@ -224,6 +225,7 @@ pub(in crate::x64) fn compile_with_features(
         carry_flags: None,
         tails: Tails::new(),
         tail_calls,
+        align_loops,
     };
     drive(emit, &order)
 }
@@ -331,4 +333,36 @@ pub(super) struct Emit<'a> {
     carry_flags: Option<(bool, [Value; 3])>,
     tails: Tails<'a, Label>,
     tail_calls: Vec<bool>,
+    align_loops: Vec<u8>,
+}
+
+fn plan_loop_aligns(func: &Function, order: &[Block], full: bool) -> Vec<u8> {
+    let mut align_loops = vec![0u8; func.blocks.len()];
+    if !full {
+        return align_loops;
+    }
+    let cfg = func.cfg();
+    let loops = cfg.loops();
+    if loops.list.is_empty() {
+        return align_loops;
+    }
+    let cold = crate::live::cold(func);
+    let mut pos = vec![usize::MAX; func.blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        pos[b.index()] = i;
+    }
+    for each in &loops.list {
+        let inner = each
+            .body
+            .iter()
+            .zip(&loops.depths)
+            .all(|(inside, &depth)| !inside || depth <= each.depth);
+        if inner && !cold[each.head.index()] {
+            let ord = pos[each.head.index()];
+            let falls_through = ord == 0
+                || (ord < order.len() && func.successors(order[ord - 1]).any(|s| s == each.head));
+            align_loops[each.head.index()] = if falls_through { 7 } else { 15 };
+        }
+    }
+    align_loops
 }
