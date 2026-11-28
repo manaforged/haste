@@ -9,10 +9,12 @@ use crate::host::HostSymbol;
 mod codesign;
 mod dwarf;
 mod elf;
+mod elf_syms;
 mod macho;
 mod patch;
 mod pe;
 mod plan;
+mod relr;
 mod shims;
 #[cfg(test)]
 mod tests;

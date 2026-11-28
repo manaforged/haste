@@ -8,10 +8,7 @@ use super::{
     push_name, resolve_sym,
 };
 
-const SECTION_NAMES: &[u8] =
-    b"\0.text\0.symtab\0.strtab\0.shstrtab\0.rodata\0.data\0.bss\0.dynstr\0.dynamic\0.debug_line\0";
-const LOCAL_FUNC_IN_TEXT: u32 = 0x0001_0002;
-const GLOBAL_FUNC_IN_TEXT: u32 = 0x0001_0012;
+use super::elf_syms::{ElfSections, GLOBAL_FUNC_IN_TEXT, build_optional_syms, write_symbols};
 
 struct ElfTables {
     dynstr: Vec<u8>,
@@ -73,140 +70,6 @@ fn write_phdr(out: &mut Buf, kind: u32, flags: u32, [off, va, fsz, msz, align]: 
     out.u64s(&[off, va, va, fsz, msz, align]);
 }
 
-fn write_shdr(
-    out: &mut Buf,
-    [name, kind, link, info]: [u32; 4],
-    [flags, addr, off, size, align, entsize]: [u64; 6],
-) {
-    out.words(&[name, kind]);
-    out.u64s(&[flags, addr, off, size]);
-    out.words(&[link, info]);
-    out.u64s(&[align, entsize]);
-}
-
-struct ElfSections {
-    rx_base: u64,
-    text_va: u64,
-    symtab_off: usize,
-    exec: (usize, usize),
-    ro: (u64, usize, usize),
-    rw: (u64, usize, usize),
-    bss: (u64, usize, usize),
-    dynstr: (usize, usize),
-    dynamic: (u64, usize, usize),
-}
-
-fn write_symbols(out: &mut Buf, exe: &Executable, sec: &ElfSections, syms: &ElfSymData) {
-    let has_syms = !exe.symbols.is_empty();
-    let nlocals = 1 + syms.prelude.len() + syms.locals.len();
-    let nsyms = if has_syms {
-        nlocals + syms.globals.len()
-    } else {
-        0
-    };
-    out.0.resize(sec.symtab_off, 0);
-    let mut strtab_off = sec.symtab_off;
-    if has_syms {
-        out.bytes(&[0; 24]);
-        for &(off, size, strx) in &syms.prelude {
-            out.words(&[strx, LOCAL_FUNC_IN_TEXT]);
-            out.u64s(&[sec.rx_base + off as u64, size as u64]);
-        }
-        for &(strx, off, size) in &syms.locals {
-            out.words(&[strx, LOCAL_FUNC_IN_TEXT]);
-            out.u64s(&[sec.text_va + u64::from(off), u64::from(size)]);
-        }
-        for &(strx, off, size) in &syms.globals {
-            out.words(&[strx, GLOBAL_FUNC_IN_TEXT]);
-            out.u64s(&[sec.text_va + u64::from(off), u64::from(size)]);
-        }
-        strtab_off = out.pos();
-        out.bytes(&syms.strtab);
-    }
-    let names_off = out.pos();
-    out.bytes(SECTION_NAMES);
-    let lines_off = out.pos();
-    out.bytes(&syms.lines);
-    out.align(8);
-    out.bytes(&[0; 64]);
-    write_shdr(
-        out,
-        [1, 1, 0, 0],
-        [
-            6,
-            sec.rx_base + sec.exec.0 as u64,
-            sec.exec.0 as u64,
-            (sec.exec.1 - sec.exec.0) as u64,
-            16,
-            0,
-        ],
-    );
-    if has_syms {
-        write_shdr(
-            out,
-            [7, 2, 3, nlocals as u32],
-            [0, 0, sec.symtab_off as u64, (nsyms * 24) as u64, 8, 24],
-        );
-        write_shdr(
-            out,
-            [15, 3, 0, 0],
-            [0, 0, strtab_off as u64, syms.strtab.len() as u64, 1, 0],
-        );
-    }
-    write_shdr(
-        out,
-        [23, 3, 0, 0],
-        [0, 0, names_off as u64, SECTION_NAMES.len() as u64, 1, 0],
-    );
-    write_shdr(
-        out,
-        [33, 1, 0, 0],
-        [2, sec.ro.0, sec.ro.1 as u64, sec.ro.2 as u64, 16, 0],
-    );
-    write_shdr(
-        out,
-        [41, 1, 0, 0],
-        [3, sec.rw.0, sec.rw.1 as u64, sec.rw.2 as u64, 8, 0],
-    );
-    write_shdr(
-        out,
-        [47, 8, 0, 0],
-        [3, sec.bss.0, sec.bss.1 as u64, sec.bss.2 as u64, 16, 0],
-    );
-    write_shdr(
-        out,
-        [52, 3, 0, 0],
-        [
-            2,
-            sec.dynstr.0 as u64,
-            sec.dynstr.0 as u64,
-            sec.dynstr.1 as u64,
-            1,
-            0,
-        ],
-    );
-    let dyn_link = if has_syms { 8 } else { 6 };
-    write_shdr(
-        out,
-        [60, 6, dyn_link, 0],
-        [
-            3,
-            sec.dynamic.0,
-            sec.dynamic.1 as u64,
-            sec.dynamic.2 as u64,
-            8,
-            16,
-        ],
-    );
-    if !syms.lines.is_empty() {
-        write_shdr(
-            out,
-            [69, 1, 0, 0],
-            [0, 0, lines_off as u64, syms.lines.len() as u64, 1, 0],
-        );
-    }
-}
-
 struct ArchLayout {
     interp: &'static [u8],
     page: usize,
@@ -255,49 +118,6 @@ fn elf_tls_addrs(arch: Arch, plan: &Plan<'_>, thread_slots: u32) -> (u64, u64, u
     (tls.total, unwind_tls, thread_tls, frame_tls)
 }
 
-fn build_prelude(
-    plan: &Plan<'_>,
-    shim_offs: &[usize],
-    [
-        stubs_off,
-        stub_size,
-        start_off,
-        start_size,
-        tramp_off,
-        tramp_size,
-        head_off,
-    ]: [usize; 7],
-    strtab: &mut Vec<u8>,
-) -> Vec<(usize, usize, u32)> {
-    let mut prelude: Vec<(usize, usize, u32)> = plan
-        .imports
-        .iter()
-        .enumerate()
-        .map(|(i, imp)| {
-            (
-                stubs_off + i * stub_size,
-                stub_size,
-                push_name(strtab, &[imp.name, "@plt"]),
-            )
-        })
-        .collect();
-    prelude.push((start_off, start_size, push_name(strtab, &["_start"])));
-    prelude.push((
-        tramp_off,
-        tramp_size,
-        push_name(strtab, &["haste_main_trampoline"]),
-    ));
-    for (i, (shim, &off)) in plan.shims.iter().zip(shim_offs).enumerate() {
-        let end = shim_offs.get(i + 1).copied().unwrap_or(head_off);
-        prelude.push((
-            off,
-            end - off,
-            push_name(strtab, &["haste_", &format!("{shim:?}")]),
-        ));
-    }
-    prelude
-}
-
 struct HeaderSpec<'a> {
     arch: Arch,
     machine: u16,
@@ -311,14 +131,15 @@ struct HeaderSpec<'a> {
     interp_off: usize,
     ro_end: usize,
     rx: (u64, usize, usize),
-    rw: (u64, usize, usize, usize),
+    relro: (u64, usize, usize, u64),
+    data_seg: (u64, usize, usize, usize),
     dyn_seg: (usize, usize),
-    relro_size: usize,
     tls_seg: (u64, usize, u64),
     tables: &'a ElfTables,
     text_va: u64,
     export_spans: &'a [(u32, u32)],
     rel_ptrs: &'a [(u64, u64)],
+    relr: &'a [u64],
 }
 
 fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) -> u64) {
@@ -337,11 +158,12 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
         spec.page as u64,
     );
     let (rx_sz, ro_end) = ((spec.rx.2 - spec.rx.1) as u64, spec.ro_end as u64);
+    let (relro_va, relro_off, relro_fsz, relro_msz) = spec.relro;
     let (dyn_va, dyn_sz) = (
-        spec.rw.0 + (spec.dyn_seg.0 - spec.rw.1) as u64,
+        relro_va + (spec.dyn_seg.0 - relro_off) as u64,
         spec.dyn_seg.1 as u64,
     );
-    let (rw_off, relro) = (spec.rw.1 as u64, spec.relro_size as u64);
+    let (data_va, data_off, data_fsz, data_msz) = spec.data_seg;
     write_phdr(out, 6, 4, [64, 64, phsz, phsz, 8]);
     write_phdr(
         out,
@@ -372,7 +194,25 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
         out,
         1,
         6,
-        [rw_off, spec.rw.0, spec.rw.2 as u64, spec.rw.3 as u64, pg],
+        [
+            relro_off as u64,
+            relro_va,
+            relro_fsz as u64,
+            relro_fsz as u64,
+            pg,
+        ],
+    );
+    write_phdr(
+        out,
+        1,
+        6,
+        [
+            data_off as u64,
+            data_va,
+            data_fsz as u64,
+            data_msz as u64,
+            pg,
+        ],
     );
     write_phdr(
         out,
@@ -380,7 +220,12 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
         6,
         [spec.dyn_seg.0 as u64, dyn_va, dyn_sz, dyn_sz, 8],
     );
-    write_phdr(out, 0x6474_E552, 4, [rw_off, spec.rw.0, relro, relro, 1]);
+    write_phdr(
+        out,
+        0x6474_E552,
+        4,
+        [relro_off as u64, relro_va, relro_fsz as u64, relro_msz, 1],
+    );
     if spec.tls_seg.2 != 0 {
         write_phdr(
             out,
@@ -417,6 +262,8 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
     spec.rel_ptrs
         .iter()
         .for_each(|&(slot, target)| out.u64s(&[slot, rel_type, target]));
+    out.u64s(spec.relr);
+    out.0.resize(spec.ro_end, 0);
 }
 
 struct EmitBody<'a> {
@@ -430,12 +277,21 @@ struct EmitBody<'a> {
     plan: &'a Plan<'a>,
     veneers: &'a super::Veneers,
     tables: &'a ElfTables,
-    dyn_meta: [u64; 6],
+    dyn_meta: [u64; 8],
 }
 
 fn write_rx_and_rw(out: &mut Buf, exe: &Executable, body: &EmitBody<'_>) -> Result<()> {
     let [stubs_off, start_off, tramp_off, text_off, rw_off, data_off] = body.offs;
-    let [got_off, dyn_off, hash_va, dynstr_va, dynsym_va, nrela] = body.dyn_meta;
+    let [
+        got_off,
+        dyn_off,
+        hash_va,
+        dynstr_va,
+        dynsym_va,
+        nrela,
+        relr_va,
+        relr_sz,
+    ] = body.dyn_meta;
     let stub_va = |name: &str| {
         Ok(body.rx_base + (stubs_off + body.plan.import_idx(name)? * body.stub_size) as u64)
     };
@@ -530,93 +386,23 @@ fn write_rx_and_rw(out: &mut Buf, exe: &Executable, body: &EmitBody<'_>) -> Resu
         (11, 24),
         (30, 8),
         (0x6FFF_FFFB, 0x0800_0001),
-        (0, 0),
     ] {
         out.i64(tag);
         out.u64(val);
     }
+    if relr_sz != 0 {
+        for (tag, val) in [(36_i64, relr_va), (35, relr_sz), (37, 8)] {
+            out.i64(tag);
+            out.u64(val);
+        }
+    }
+    out.u64s(&[0, 0]);
     out.0.resize(data_off, 0);
     out.bytes(&exe.data);
     for ptr in exe.pointers.iter().filter(|ptr| !ptr.in_rodata) {
         out.patch_u64(data_off + ptr.offset as usize, resolve(&ptr.symbol)?);
     }
     Ok(())
-}
-
-struct ElfSymData {
-    strtab: Vec<u8>,
-    locals: Vec<(u32, u32, u32)>,
-    globals: Vec<(u32, u32, u32)>,
-    prelude: Vec<(usize, usize, u32)>,
-    lines: Vec<u8>,
-    shdr_off: usize,
-    shstrndx: u16,
-    shnum: u16,
-}
-
-fn build_optional_syms(
-    exe: &Executable,
-    plan: &Plan,
-    shim_offs: &[usize],
-    offs: [usize; 7],
-    (symtab_off, text_va, fn_starts): (usize, u64, &[u32]),
-) -> ElfSymData {
-    let has_syms = !exe.symbols.is_empty();
-    let mut strtab = Vec::new();
-    let (locals, globals, prelude) = if has_syms {
-        strtab.push(0);
-        let (local_syms, export_syms) = exe.split_symbols();
-        let local_strx = Executable::push_prefixed_names(&local_syms, "", &mut strtab);
-        let export_strx = Executable::push_prefixed_names(&export_syms, "", &mut strtab);
-        let span = |sym: &ExeSymbol| (sym.offset, exe.fn_size(fn_starts, sym.offset));
-        let locals = local_strx
-            .into_iter()
-            .zip(&local_syms)
-            .map(|(strx, s)| {
-                let (off, sz) = span(s);
-                (strx, off, sz)
-            })
-            .collect();
-        let globals = export_strx
-            .into_iter()
-            .zip(&export_syms)
-            .map(|(strx, s)| {
-                let (off, sz) = span(s);
-                (strx, off, sz)
-            })
-            .collect();
-        (
-            locals,
-            globals,
-            build_prelude(plan, shim_offs, offs, &mut strtab),
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
-    let want_lines = !exe.sources.is_empty() || !exe.lines.is_empty();
-    let lines = if want_lines {
-        super::dwarf::debug_line(text_va, exe.text.len() as u32, &exe.lines, &exe.sources)
-    } else {
-        Vec::new()
-    };
-    let sym_bytes = if has_syms {
-        (1 + prelude.len() + locals.len() + globals.len()) * 24 + strtab.len()
-    } else {
-        0
-    };
-    let shdr_off = (symtab_off + sym_bytes + SECTION_NAMES.len() + lines.len()).next_multiple_of(8);
-    let shstrndx: u16 = if has_syms { 4 } else { 2 };
-    let shnum: u16 = if has_syms { 10 } else { 8 } + u16::from(!lines.is_empty());
-    ElfSymData {
-        strtab,
-        locals,
-        globals,
-        prelude,
-        lines,
-        shdr_off,
-        shstrndx,
-        shnum,
-    }
 }
 
 pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Result<Vec<u8>> {
@@ -642,23 +428,24 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         1 + plan.imports.len() + exports.len(),
     );
     let (tls, unwind_tls, thread_tls, frame_tls) = elf_tls_addrs(arch, &plan, exe.thread_slots);
-    let phnum = if tls == 0 { 7 } else { 8 };
+    let phnum = if tls == 0 { 8 } else { 9 };
     let interp_off = 64 + phnum * 56;
     let hash_off = (interp_off + interp.len()).next_multiple_of(8);
     let dynsym_off = (hash_off + (2 + tables.buckets.len() + nsyms) * 4).next_multiple_of(8);
     let dynstr_off = dynsym_off + nsyms * 24;
     let rela_off = (dynstr_off + tables.dynstr.len()).next_multiple_of(8);
-    let nrel_ptrs = exe
+    let has_relr = exe
         .pointers
         .iter()
-        .filter(|p| !matches!(p.symbol, Symbol::Word(_)))
+        .any(|p| !matches!(p.symbol, Symbol::Word(_)) && p.offset % 8 == 0);
+    let n_unaligned = exe
+        .pointers
+        .iter()
+        .filter(|p| !matches!(p.symbol, Symbol::Word(_)) && p.offset % 8 != 0)
         .count();
-    let nrela = plan.imports.len() + nrel_ptrs;
-    let ro_end = rela_off + nrela * 24;
-    let stubs_off = ro_end.next_multiple_of(16);
-    let start_off = (stubs_off + plan.imports.len() * stub_size).next_multiple_of(16);
-    let tramp_off = (start_off + start_size).next_multiple_of(16);
-    let shims_off = (tramp_off + tramp_size).next_multiple_of(16);
+    let nrela = plan.imports.len() + n_unaligned;
+    let relr_off = rela_off + nrela * 24;
+    let dyn_size = (tables.needed.len() + 11 + if has_relr { 3 } else { 0 }) * 16;
     let probe_addrs = SectionAddrs {
         text: rx_base,
         thread_key: rx_base,
@@ -673,25 +460,69 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         unwind_walk: rx_base,
         ..SectionAddrs::default()
     };
-    let (shim_offs, head_off) =
-        plan_shims(arch, Os::Linux, &plan, rx_base, shims_off, probe_addrs)?;
-    let veneers = plan_veneers(exe, &plan, rx_base, head_off, &shim_offs, |_, _| stubs_off)?;
-    let text_off = head_off + veneers.pre_len;
-    let rw_off =
-        (text_off + exe.text.len().next_multiple_of(16) + veneers.post_len).next_multiple_of(16);
-    let rw_va = (rw_off + 2 * page) as u64;
-    let dso_off = rw_off + exe.rodata.len();
-    let got_off = (dso_off + 8).next_multiple_of(8);
-    let (dyn_off, dyn_size) = (
-        got_off + plan.imports.len() * 8,
-        (tables.needed.len() + 11) * 16,
-    );
-    let data_off = (dyn_off + dyn_size).next_multiple_of(page);
-    let relro_size = data_off - rw_off;
+    let mut relr_cap = 0usize;
+    let (
+        ro_end,
+        stubs_off,
+        start_off,
+        tramp_off,
+        shim_offs,
+        head_off,
+        veneers,
+        text_off,
+        rw_off,
+        dso_off,
+        got_off,
+        dyn_off,
+        relro_fsz,
+        relro_msz,
+        data_off,
+        rodata_va,
+        data_va,
+        relr,
+    ) = loop {
+        let ro_end = relr_off + relr_cap * 8;
+        let stubs_off = ro_end.next_multiple_of(16);
+        let start_off = (stubs_off + plan.imports.len() * stub_size).next_multiple_of(16);
+        let tramp_off = (start_off + start_size).next_multiple_of(16);
+        let shims_off = (tramp_off + tramp_size).next_multiple_of(16);
+        let (shim_offs, head_off) =
+            plan_shims(arch, Os::Linux, &plan, rx_base, shims_off, probe_addrs)?;
+        let veneers = plan_veneers(exe, &plan, rx_base, head_off, &shim_offs, |_, _| stubs_off)?;
+        let text_off = head_off + veneers.pre_len;
+        let rw_off = (text_off + exe.text.len().next_multiple_of(16) + veneers.post_len)
+            .next_multiple_of(16);
+        let rodata_va = (rw_off + 2 * page) as u64;
+        let dso_off = rw_off + exe.rodata.len();
+        let got_off = (dso_off + 8).next_multiple_of(8);
+        let dyn_off = got_off + plan.imports.len() * 8;
+        let relro_fsz = dyn_off + dyn_size - rw_off;
+        let relro_va_end = (rodata_va + relro_fsz as u64).next_multiple_of(page as u64);
+        let relro_msz = relro_va_end - rodata_va;
+        let data_off = (dyn_off + dyn_size).next_multiple_of(16);
+        let data_va = relro_va_end + (data_off % page) as u64;
+        let relr_addrs: Vec<u64> = exe
+            .pointers
+            .iter()
+            .filter(|p| !matches!(p.symbol, Symbol::Word(_)) && p.offset % 8 == 0)
+            .map(|p| if p.in_rodata { rodata_va } else { data_va } + u64::from(p.offset))
+            .collect();
+        let relr = super::relr::encode(relr_addrs);
+        if relr.len() <= relr_cap {
+            break (
+                ro_end, stubs_off, start_off, tramp_off, shim_offs, head_off, veneers, text_off,
+                rw_off, dso_off, got_off, dyn_off, relro_fsz, relro_msz, data_off, rodata_va,
+                data_va, relr,
+            );
+        }
+        relr_cap = relr.len();
+    };
     let data_end = data_off + exe.data.len();
-    let (rw_filesz, symtab_off) = (data_end - rw_off, data_end.next_multiple_of(8));
-    let (bss_in_rw, (key_off, bss_total)) =
-        (rw_filesz.next_multiple_of(16), plan.bss_layout(exe.bss));
+    let symtab_off = data_end.next_multiple_of(8);
+    let (bss_in_data, (key_off, bss_total)) = (
+        exe.data.len().next_multiple_of(16),
+        plan.bss_layout(exe.bss),
+    );
     let prelude_offs = [
         stubs_off, stub_size, start_off, start_size, tramp_off, tramp_size, head_off,
     ];
@@ -702,14 +533,14 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         prelude_offs,
         (symtab_off, rx_base + text_off as u64, &fn_starts),
     );
-    let (rodata_va, data_va, bss_va) = (rw_va, rw_va + relro_size as u64, rw_va + bss_in_rw as u64);
+    let bss_va = data_va + bss_in_data as u64;
     let (unwind_table, unwind_walk) = plan.unwind_addrs(exe, rodata_va, rx_base, &shim_offs);
     let addrs = SectionAddrs {
         text: rx_base + text_off as u64,
         rodata: rodata_va,
         data: data_va,
         bss: bss_va,
-        dso_handle: rw_va + (dso_off - rw_off) as u64,
+        dso_handle: rodata_va + (dso_off - rw_off) as u64,
         thread_key: bss_va + u64::from(key_off),
         tlv_desc: 0,
         unwind_tls,
@@ -720,11 +551,11 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
     };
     let stub_va =
         |name: &str| Ok(rx_base + (stubs_off + plan.import_idx(name)? * stub_size) as u64);
-    let mut rel_ptrs = Vec::with_capacity(nrel_ptrs);
+    let mut rel_ptrs = Vec::with_capacity(n_unaligned);
     for ptr in exe
         .pointers
         .iter()
-        .filter(|p| !matches!(p.symbol, Symbol::Word(_)))
+        .filter(|p| !matches!(p.symbol, Symbol::Word(_)) && p.offset % 8 != 0)
     {
         let slot = if ptr.in_rodata { rodata_va } else { data_va } + u64::from(ptr.offset);
         let target = resolve_sym(&ptr.symbol, addrs, rx_base, &shim_offs, &plan, &stub_va)?;
@@ -744,17 +575,23 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         interp_off,
         ro_end,
         rx: (rx_base, stubs_off, rw_off),
-        rw: (rw_va, rw_off, rw_filesz, bss_in_rw + bss_total as usize),
+        relro: (rodata_va, rw_off, relro_fsz, relro_msz),
+        data_seg: (
+            data_va,
+            data_off,
+            exe.data.len(),
+            bss_in_data + bss_total as usize,
+        ),
         dyn_seg: (dyn_off, dyn_size),
-        relro_size,
-        tls_seg: (bss_va, rw_off + bss_in_rw, tls),
+        tls_seg: (bss_va, data_off + bss_in_data, tls),
         tables: &tables,
         text_va: addrs.text,
         export_spans: &export_spans,
         rel_ptrs: &rel_ptrs,
+        relr: &relr,
     };
     write_ro_prefix(&mut out, &hdr, |idx| {
-        rw_va + ((got_off - rw_off) + idx * 8) as u64
+        rodata_va + ((got_off - rw_off) + idx * 8) as u64
     });
     let body = EmitBody {
         arch,
@@ -774,6 +611,8 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
             dynstr_off as u64,
             dynsym_off as u64,
             nrela as u64,
+            relr_off as u64,
+            (relr.len() * 8) as u64,
         ],
     };
     write_rx_and_rw(&mut out, exe, &body)?;
@@ -784,9 +623,9 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         exec: (stubs_off, rw_off),
         ro: (rodata_va, rw_off, exe.rodata.len()),
         rw: (data_va, data_off, exe.data.len()),
-        bss: (bss_va, rw_off + bss_in_rw, bss_total as usize),
+        bss: (bss_va, data_off + bss_in_data, bss_total as usize),
         dynstr: (dynstr_off, tables.dynstr.len()),
-        dynamic: (rw_va + (dyn_off - rw_off) as u64, dyn_off, dyn_size),
+        dynamic: (rodata_va + (dyn_off - rw_off) as u64, dyn_off, dyn_size),
     };
     write_symbols(&mut out, exe, &sec, &syms);
     Ok(out.0)

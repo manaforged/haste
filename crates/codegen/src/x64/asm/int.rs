@@ -88,8 +88,19 @@ impl Asm {
         );
     }
 
-    fn alu_imm_width(&mut self, lock: bool, w: bool, op: Alu, dst: Rm, imm: i32) {
+    fn alu_imm_width(&mut self, lock: bool, mut w: bool, op: Alu, dst: Rm, imm: i32) {
         self.alu_flags(op);
+        if !lock
+            && matches!(op, Alu::Cmp)
+            && imm == 0
+            && let Rm::Reg(r) = dst
+        {
+            self.encode(&[], w, &[0x85], r, dst, false);
+            return;
+        }
+        if !lock && w && matches!(op, Alu::And) && imm >= 0 && matches!(dst, Rm::Reg(_)) {
+            w = false;
+        }
         let prefix: &[u8] = if lock { &[0xF0] } else { &[] };
         if let Ok(small) = i8::try_from(imm) {
             self.encode(prefix, w, &[0x83], op as u8, dst, false);
@@ -123,15 +134,26 @@ impl Asm {
         self.alu_flags(op);
         match size {
             Size::B => {
-                self.encode(
-                    if lock { &[0xF0] } else { &[] },
-                    false,
-                    &[0x80],
-                    op as u8,
-                    dst,
-                    dst.byte_rex(),
-                );
-                self.imm(&[imm as u8]);
+                if !lock
+                    && matches!(op, Alu::Cmp)
+                    && (imm as u8) == 0
+                    && let Rm::Reg(r) = dst
+                {
+                    self.encode(&[], false, &[0x84], r, dst, dst.byte_rex());
+                } else if !lock && matches!(dst, Rm::Reg(0)) {
+                    self.code.push(op as u8 * 8 + 4);
+                    self.imm(&[imm as u8]);
+                } else {
+                    self.encode(
+                        if lock { &[0xF0] } else { &[] },
+                        false,
+                        &[0x80],
+                        op as u8,
+                        dst,
+                        dst.byte_rex(),
+                    );
+                    self.imm(&[imm as u8]);
+                }
             }
             Size::W => {
                 let prefix: &[u8] = if lock { &[0xF0, 0x66] } else { &[0x66] };
@@ -169,14 +191,44 @@ impl Asm {
 
     pub fn test_imm8(&mut self, reg: Reg, imm: u8) {
         self.flags_overwritten();
-        self.encode(&[], false, &[0xF6], 0, reg.into(), Rm::from(reg).byte_rex());
-        self.code.push(imm);
+        if reg == Reg::Rax {
+            self.code.extend([0xA8, imm]);
+        } else {
+            self.encode(&[], false, &[0xF6], 0, reg.into(), Rm::from(reg).byte_rex());
+            self.code.push(imm);
+        }
     }
 
     /// `test` of the low `size` bytes of `rm` with `imm`.
     pub fn test_imm_sized(&mut self, size: Size, rm: impl Into<Rm>, imm: i32) {
         self.flags_overwritten();
-        self.sized(false, size, (&[0xF6], &[0xF7]), 0, rm.into());
+        let rm = rm.into();
+        if let Rm::Reg(r) = rm {
+            if size == Size::B || (imm >= 0 && imm <= 0x7F) {
+                if r == 0 {
+                    self.code.extend([0xA8, imm as u8]);
+                } else {
+                    self.encode(&[], false, &[0xF6], 0, rm, rm.byte_rex());
+                    self.code.push(imm as u8);
+                }
+                return;
+            }
+            let eff = if size == Size::Q && imm >= 0 {
+                Size::D
+            } else {
+                size
+            };
+            if r == 0 && eff != Size::W {
+                self.rex(eff == Size::Q, 0, 0, 0, false);
+                self.code.push(0xA9);
+                self.imm(&imm.to_le_bytes());
+                return;
+            }
+            self.sized(false, eff, (&[0xF6], &[0xF7]), 0, rm);
+            self.imm_sized(eff, imm);
+            return;
+        }
+        self.sized(false, size, (&[0xF6], &[0xF7]), 0, rm);
         self.imm_sized(size, imm);
     }
 

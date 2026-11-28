@@ -17,6 +17,7 @@ use crate::sync::lock;
 pub(crate) mod cache;
 mod emit;
 mod icf;
+mod outline;
 mod queue;
 mod reach;
 mod rodata;
