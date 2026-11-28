@@ -425,6 +425,44 @@ pub fn case_reg_trial_sum_obligation(seed: i64) -> i64 {
     i64::from(total)
 }
 
+pub fn case_const_slice_unwrap(input: i64) -> i64 {
+    const LAST: usize = *[2, 5, 9].last().unwrap();
+    const FIRST: usize = *[2, 5, 9].first().unwrap();
+    const MID: usize = [2, 5, 9].last().copied().unwrap();
+    const IDX: usize = [3, 6, 11][2];
+    const OPT: usize = Some(4).unwrap();
+    const DEREF: usize = *(&7usize);
+    enum MyOpt {
+        Some(usize),
+        None,
+    }
+    impl MyOpt {
+        const fn unwrap(self) -> usize {
+            match self {
+                MyOpt::Some(v) => v + 100,
+                MyOpt::None => 77,
+            }
+        }
+    }
+    const CUSTOM_SOME: usize = MyOpt::Some(5).unwrap();
+    const CUSTOM_NONE: usize = MyOpt::None.unwrap();
+    let arr: [i64; LAST + 1] = [input; LAST + 1];
+    arr[FIRST] + (MID + IDX + OPT + DEREF + CUSTOM_SOME + CUSTOM_NONE) as i64
+}
+
+mod format_const_shadow {
+    #[allow(non_upper_case_globals)]
+    pub const args: &str = "const_shadow";
+
+    pub fn render(x: i64) -> String {
+        format!("{x}:{}", args.len())
+    }
+}
+
+pub fn case_format_args_const_shadow(input: i64) -> i64 {
+    format_const_shadow::render(input).len() as i64
+}
+
 pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_lazy_table", case_lazy_table),
     ("case_wide_float", case_wide_float),
@@ -454,4 +492,6 @@ pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_const_compound_types", case_const_compound_types),
     ("case_macro_opaque_forward", case_macro_opaque_forward),
     ("case_reg_trial_sum_obligation", case_reg_trial_sum_obligation),
+    ("case_const_slice_unwrap", case_const_slice_unwrap),
+    ("case_format_args_const_shadow", case_format_args_const_shadow),
 ];

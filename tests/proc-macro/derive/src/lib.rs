@@ -62,3 +62,19 @@ pub fn literals(_input: TokenStream) -> TokenStream {
     out.extend([TokenTree::Literal(proc_macro::Literal::i64_suffixed(40)), TokenTree::Punct(proc_macro::Punct::new('+', proc_macro::Spacing::Alone)), TokenTree::Literal(proc_macro::Literal::u8_unsuffixed(2))]);
     out
 }
+
+#[proc_macro_attribute]
+pub fn replace_struct(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let name = name_after(&item, "struct");
+    format!("#[derive(Debug)] pub struct {name}(pub i64);")
+        .parse()
+        .unwrap()
+}
+
+#[proc_macro_attribute]
+pub fn replace_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let name = name_after(&item, "impl");
+    format!("impl {name} {{ pub fn val(self) -> i64 {{ self.0 * 3 }} }}")
+        .parse()
+        .unwrap()
+}

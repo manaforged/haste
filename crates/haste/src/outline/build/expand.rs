@@ -273,9 +273,9 @@ impl Loader<'_> {
     }
 
     /// Adds `source`, the output of procedural macro `name`, to module `module` in the module's textual scope.
-    pub fn insert(&mut self, module: usize, source: Source, name: &str) -> Result<()> {
+    pub fn insert(&mut self, module: usize, source: Source, name: &str, origin: u64) -> Result<()> {
         self.scope = self.out.modules[module].textual.clone();
-        let result = self.splice(module, Ok(source), name, 0);
+        let result = self.splice(module, Ok(source), name, origin);
         self.scope = None;
         result
     }

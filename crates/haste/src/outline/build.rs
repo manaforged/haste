@@ -544,12 +544,21 @@ fn child_dir(found: &Path, by_attr: bool, name: &str) -> PathBuf {
     }
 }
 
-fn child_origin(parent: &File, kind: u8, at: u32) -> u64 {
+pub(super) fn child_origin(parent: &File, kind: u8, at: u32) -> u64 {
+    proc_origin(parent, kind, at, 0)
+}
+
+pub(crate) fn proc_origin(parent: &File, kind: u8, at: u32, extra: u32) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = rustc_hash::FxHasher::default();
-    parent.expand_origin.hash(&mut hasher);
+    if parent.expand_origin == 0 {
+        parent.source.path.hash(&mut hasher);
+    } else {
+        parent.expand_origin.hash(&mut hasher);
+    }
     kind.hash(&mut hasher);
     at.hash(&mut hasher);
+    extra.hash(&mut hasher);
     hasher.finish().max(1)
 }
 
