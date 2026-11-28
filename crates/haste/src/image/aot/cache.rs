@@ -39,7 +39,10 @@ pub(crate) use inline::InlineCacheHit;
 use inline::{InlCache, inline_bundle_path};
 #[cfg(test)]
 use relocs::stable_file_key;
-use relocs::{LocalFileIndex, collect_inlined_local_files, hash_str, relocs_unwind_digest};
+use relocs::{
+    LocalFileIndex, TransitiveLocalFiles, collect_inlined_local_files_cached, hash_str,
+    relocs_unwind_digest,
+};
 use stamps::{compute_bundle_key, resolve_aot_fn, should_skip_aot_flush};
 use tables::{BundleEncoder, SharedTables, decode_symbol_list, read_code_span};
 use view::BundleView;
@@ -156,6 +159,7 @@ pub(crate) struct AotCache {
     stamps: Stamps,
     file_index: OnceLock<LocalFileIndex>,
     local_file_stamps: OnceLock<HashMap<u64, u64>>,
+    transitive_local: OnceLock<TransitiveLocalFiles>,
     view: BundleView,
     decoded_codes: Box<[OnceLock<Option<Arc<AotCode>>>]>,
     compiled_inlined: Mutex<HashMap<usize, Vec<(u32, u32)>>>,
@@ -205,6 +209,7 @@ impl AotCache {
             stamps,
             file_index: OnceLock::new(),
             local_file_stamps: OnceLock::new(),
+            transitive_local: OnceLock::new(),
             view,
             decoded_codes,
             compiled_inlined: Mutex::default(),
@@ -245,7 +250,14 @@ impl AotCache {
         index: usize,
         relocs: &[SymbolSource],
     ) {
-        let files = collect_inlined_local_files(cx, reached, plan, index, relocs);
+        let files = collect_inlined_local_files_cached(
+            cx,
+            reached,
+            plan,
+            index,
+            relocs,
+            Some(&self.transitive_local),
+        );
         if !files.is_empty() {
             lock(&self.compiled_inlined).insert(index, files);
         }
@@ -392,6 +404,7 @@ impl AotCache {
             template,
             plan,
             relocs,
+            Some(&self.transitive_local),
         );
     }
 

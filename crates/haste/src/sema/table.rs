@@ -36,7 +36,6 @@ impl<K, V> Table<K, V> {
         &self.shards[shard_index::<_, SHARDS>(key)].0
     }
 
-    /// A clone of the value stored under `key`.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q> + Eq + Hash,
@@ -63,18 +62,29 @@ impl<K, V> Table<K, V> {
         write_lock(self.shard(&key)).insert(key, value);
     }
 
-    /// A clone of the value stored under `key`, inserting `make()` when absent.
     pub fn get_or_insert_with(&self, key: K, make: impl FnOnce() -> V) -> V
+    where
+        K: Eq + Hash,
+        V: Clone,
+    {
+        self.get_or_insert_with_flag(key, make).0
+    }
+
+    pub fn get_or_insert_with_flag(&self, key: K, make: impl FnOnce() -> V) -> (V, bool)
     where
         K: Eq + Hash,
         V: Clone,
     {
         let shard = self.shard(&key);
         if let Some(found) = read_lock(shard).get(&key).cloned() {
-            return found;
+            return (found, false);
         }
         let made = make();
-        write_lock(shard).entry(key).or_insert(made).clone()
+        let mut map = write_lock(shard);
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), false),
+            std::collections::hash_map::Entry::Vacant(e) => (e.insert(made).clone(), true),
+        }
     }
 
     /// Removes and returns the value stored under `key`.
