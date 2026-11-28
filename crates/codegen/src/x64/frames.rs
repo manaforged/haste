@@ -214,7 +214,9 @@ impl Emit<'_> {
     pub(super) fn emit_cold_calls(&mut self) {
         self.invalidate_spills();
         let mut saved_leaf: Option<Vec<Reg>> = None;
-        for call in std::mem::take(&mut self.cold_calls) {
+        let mut cold_calls = std::mem::take(&mut self.cold_calls);
+        cold_calls.sort_by_key(|c| matches!(c, ColdCall::ThreadCell(..)));
+        for call in cold_calls {
             match call {
                 ColdCall::Frame(cold, back, target) => {
                     self.asm.bind(cold);
