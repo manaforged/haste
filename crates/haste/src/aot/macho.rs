@@ -353,7 +353,7 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
     let (libs, ordinals, two_level) = plan.macho_libs(&exe.extra_libs);
 
     let tls = if arch == Arch::Arm64 {
-        TlsLayout::compute(&plan, exe.thread_slots)
+        TlsLayout::compute(&plan, exe.thread_slots, true)
     } else {
         TlsLayout::default()
     };
