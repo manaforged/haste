@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 
-use crate::image::aot::{AotQueue, AotWork, collect_warm_callees, lpt_chunks};
+use crate::image::aot::{AotQueue, AotWork, collect_warm_callees};
 use crate::image::stencil::DictConfig;
 use crate::image::{Image, ImageMode};
 use crate::lower::{self, Slots};
@@ -17,8 +17,6 @@ use super::{
     AOT_MIN_PARALLEL, MAX_PARALLEL_WAVES, Plan, WorkerBatch, WorkerOutput, bucket_work,
     prime_eval_requests,
 };
-
-const AOT_MAX_BUCKET: usize = 64;
 
 fn seed_aot_roots(reached: &Reached, roots: &[usize]) -> (Vec<AtomicBool>, Vec<usize>) {
     let claimed: Vec<AtomicBool> = (0..reached.list.len())
@@ -60,12 +58,9 @@ impl Image {
             broken.insert(idx, err);
         }
         let items: Box<[ItemRef]> = reached.list.iter().map(|((item, _), _)| *item).collect();
-        let queue = AotQueue::new(
-            claimed,
-            items,
-            AOT_MAX_BUCKET,
-            lpt_chunks(bucket_work(reached, &work), AOT_MAX_BUCKET),
-        );
+        let mut init_buckets = bucket_work(reached, &work);
+        init_buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        let queue = AotQueue::new(claimed, items, init_buckets);
         if let Some(aot) = image.aot() {
             lock(aot).frontier = Some(Arc::clone(&queue));
         }
@@ -114,12 +109,16 @@ impl Image {
                 }
                 deferred.sort_unstable();
                 deferred.dedup();
-                queue.reseed_buckets(lpt_chunks(bucket_work(reached, &deferred), AOT_MAX_BUCKET));
+                let mut next = bucket_work(reached, &deferred);
+                next.sort_by_key(|b| std::cmp::Reverse(b.len()));
+                queue.reseed_buckets(next);
             }
             if !deferred.is_empty() {
                 deferred.sort_unstable();
                 deferred.dedup();
-                queue.reseed_buckets(lpt_chunks(bucket_work(reached, &deferred), AOT_MAX_BUCKET));
+                let mut next = bucket_work(reached, &deferred);
+                next.sort_by_key(|b| std::cmp::Reverse(b.len()));
+                queue.reseed_buckets(next);
                 let was_parallel = std::mem::replace(&mut cx.in_parallel, false);
                 image.drain_aot_serial(cx, reached, &queue, plan, &mut broken);
                 cx.in_parallel = was_parallel;
@@ -176,7 +175,8 @@ impl Image {
             for (idx, err) in batch_errors {
                 broken.insert(idx, err);
             }
-            let buckets = lpt_chunks(bucket_work(reached, &work), AOT_MAX_BUCKET);
+            let mut buckets = bucket_work(reached, &work);
+            buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
             for (idx, err) in self.compile_buckets(cx, reached, &buckets, plan) {
                 broken.insert(idx, err);
             }

@@ -328,6 +328,7 @@ impl Image {
                 }
             }
         }
+        aot_roots[2..].sort_unstable_by(|a, b| pre_exports[a].cmp(&pre_exports[b]));
         let panic_abort = user_panic_abort(cx, reached, user_main);
         let (live, vmask) = vdce::VtableMask::converge(cx, reached, &state.vtables, |vmask| {
             let live = AotReach::collect(&state, &aot_roots, vmask, !panic_abort);
@@ -499,7 +500,9 @@ fn collect_exe_symbols(
         }
     }
     if include_locals {
-        for (off, index) in local_at_off {
+        let mut locals: Vec<(u32, usize)> = local_at_off.into_iter().collect();
+        locals.sort_unstable_by_key(|&(off, _)| off);
+        for (off, index) in locals {
             out.push(ExeSymbol {
                 offset: off,
                 name: reached.list.get(index).map_or_else(
