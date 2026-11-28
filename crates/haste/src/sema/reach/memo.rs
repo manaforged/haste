@@ -30,7 +30,7 @@ use encode::{
 };
 
 pub(super) const MEMO_MAGIC: [u8; 8] = *b"HSTRCH01";
-pub(super) const MEMO_VERSION: u32 = 6;
+pub(super) const MEMO_VERSION: u32 = 7;
 pub(super) const HEADER_LEN: usize = 64;
 pub(super) const RECORD_LEN: usize = 24;
 const MAX_BUNDLES: usize = 16;
@@ -398,6 +398,7 @@ fn compute_config_digest(outline: &Outline, stamps: &Stamps, global_alloc: Optio
     let t_hash = target_hash(&target);
     let triple_hash = hash_str(target.triple);
     let release = crate::profile() == Profile::Release;
+    let in_host = crate::in_host_target();
     let alloc_stamp = global_alloc
         .and_then(|item| {
             let k = stable_entry_item_key(outline, stamps, item)?;
@@ -413,6 +414,7 @@ fn compute_config_digest(outline: &Outline, stamps: &Stamps, global_alloc: Optio
         t_hash,
         triple_hash,
         release,
+        in_host,
         alloc_stamp,
     )
         .hash(&mut h);
@@ -446,7 +448,12 @@ impl ReachMemoCache {
         }
         let target = crate::host_target().direct_calls(true);
         let t_hash = target_hash(&target);
-        let tc_key = cx.store().substrate().map_or(0, |s| s.toolchain_hash());
+        let tc_key = cx
+            .store()
+            .substrate()
+            .map(|s| s.toolchain_hash())
+            .or_else(|| cx.store().warm_state().toolchain_key())
+            .unwrap_or(0);
         let stamps = Stamps::compute(cx.outline, tc_key, t_hash);
         let config_digest = compute_config_digest(cx.outline, &stamps, cx.global_allocator());
         let ws_path = ws_bundle_path(compute_ws_key(cx.outline, config_digest));
@@ -631,6 +638,48 @@ impl ReachMemoCache {
             eprintln!(
                 "[reach-memo] ws_loaded={ws_loaded} tc_loaded={tc_loaded} hits={hits} misses={misses} ws_flushed={ws_flushed} tc_flushed={tc_flushed}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::graph::cfg::Target as CfgTarget;
+
+    #[test]
+    fn config_digest_separates_host_target_profile_and_x64_baseline() {
+        let outline = Outline::file(Path::new("main.rs"), CfgTarget::default());
+        let stamps = Stamps::compute(&outline, 0, 1);
+
+        let mut rel_cfg = Config::for_target(haste_codegen::Target::host());
+        rel_cfg.profile = Profile::Release;
+        let (rel_target, rel_host) = crate::with_config(Arc::new(rel_cfg.clone()), || {
+            let normal = compute_config_digest(&outline, &stamps, None);
+            let host = crate::with_host_target(|| compute_config_digest(&outline, &stamps, None));
+            (normal, host)
+        });
+        assert_ne!(rel_target, rel_host);
+        assert_ne!(compute_tc_key(42, rel_target), compute_tc_key(42, rel_host));
+
+        let dbg_cfg = Config::for_target(haste_codegen::Target::host());
+        let (dbg_target, dbg_host) = crate::with_config(Arc::new(dbg_cfg), || {
+            let normal = compute_config_digest(&outline, &stamps, None);
+            let host = crate::with_host_target(|| compute_config_digest(&outline, &stamps, None));
+            (normal, host)
+        });
+        assert_ne!(dbg_target, dbg_host);
+        assert_ne!(dbg_target, rel_target);
+        assert_ne!(dbg_host, rel_host);
+
+        if haste_codegen::Target::host().arch == haste_codegen::Arch::X64 {
+            let mut base_cfg = rel_cfg;
+            base_cfg.x64_baseline = true;
+            let rel_base = crate::with_config(Arc::new(base_cfg), || {
+                compute_config_digest(&outline, &stamps, None)
+            });
+            assert_ne!(rel_target, rel_base);
         }
     }
 }
