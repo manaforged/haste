@@ -365,3 +365,209 @@ pub(super) fn retire_counter(
     }
     false
 }
+
+fn exit_only_chain(
+    state: &State<'_>,
+    each: &Loop,
+    counter: &IvInfo,
+) -> Option<(Vec<Inst>, Vec<Block>)> {
+    let mut in_uses = vec![0_u32; state.func.types.len()];
+    let mut out_blocks = Vec::new();
+    let mut out_uses = vec![0_u32; state.func.types.len()];
+    for (b_idx, block) in state.func.blocks.iter().enumerate() {
+        let blk = Block(b_idx as u32);
+        let inside = is_in_loop(each, blk);
+        let mut blk_uses_iv = false;
+        for &inst in &block.insts {
+            state.func.insts[inst.index()].op.for_operands(|v| {
+                let rv = state.value_of(v);
+                if inside {
+                    in_uses[rv.index()] += 1;
+                } else {
+                    out_uses[rv.index()] += 1;
+                    if rv == counter.iv {
+                        blk_uses_iv = true;
+                    }
+                }
+            });
+        }
+        if blk_uses_iv {
+            out_blocks.push(blk);
+        }
+    }
+    if out_blocks.is_empty() {
+        return None;
+    }
+    for &(pred, arm, _) in &counter.back_steps {
+        let arg = state.value_of(edge_arg(state.func, pred, arm, counter.iv_idx)?);
+        in_uses[arg.index()] = in_uses[arg.index()].saturating_sub(1);
+    }
+    let mut retired = vec![false; state.func.insts.len()];
+    let mut chain = Vec::new();
+    loop {
+        let mut progressed = false;
+        for &blk in state.cfg.rpo.iter().rev().filter(|&&b| is_in_loop(each, b)) {
+            for &inst in state.func.blocks[blk.index()].insts.iter().rev() {
+                let data = &state.func.insts[inst.index()];
+                if !retired[inst.index()]
+                    && data.op.is_speculable()
+                    && data
+                        .result
+                        .is_some_and(|r| in_uses[r.index()] == 0 && out_uses[r.index()] == 0)
+                {
+                    retired[inst.index()] = true;
+                    progressed = true;
+                    chain.push(inst);
+                    data.op.for_operands(|v| {
+                        let rv = state.value_of(v);
+                        in_uses[rv.index()] = in_uses[rv.index()].saturating_sub(1);
+                    });
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (in_uses[counter.iv.index()] == 0).then_some((chain, out_blocks))
+}
+
+fn replace_iv_in_block(
+    state: &mut State<'_>,
+    blk: Block,
+    counter_iv: Value,
+    sib_iv: Value,
+    sib_init: Value,
+    cnt_init: Value,
+) {
+    let (repl, skip) = if state.const_i64(cnt_init) == Some(0) {
+        let sub = state.emit_at(
+            blk,
+            0,
+            Op::Binary(Binary::Isub, sib_iv, sib_init),
+            Type::I64,
+        );
+        (sub, 1)
+    } else {
+        let diff = state.emit_at(
+            blk,
+            0,
+            Op::Binary(Binary::Isub, sib_iv, sib_init),
+            Type::I64,
+        );
+        let add = state.emit_at(blk, 1, Op::Binary(Binary::Iadd, diff, cnt_init), Type::I64);
+        (add, 2)
+    };
+    let len = state.func.blocks[blk.index()].insts.len();
+    for pos in skip..len {
+        let inst = state.func.blocks[blk.index()].insts[pos];
+        state.func.insts[inst.index()]
+            .op
+            .map_operands(|v| if v == counter_iv { repl } else { v });
+    }
+}
+
+pub(super) fn retire_exit_counter(
+    state: &mut State<'_>,
+    each: &Loop,
+    edges: &[(Block, EdgeArm, bool)],
+    ivs: &[IvInfo],
+) -> bool {
+    if state.renamed {
+        return false;
+    }
+    for counter in ivs {
+        let Some(sib) = ivs
+            .iter()
+            .find(|sib| sib.iv != counter.iv && same_steps(counter, sib))
+        else {
+            continue;
+        };
+        let Some((chain, out_blocks)) = exit_only_chain(state, each, counter) else {
+            continue;
+        };
+        let sib_init = state.value_of(sib.init_edges[0].2);
+        let cnt_init = state.value_of(counter.init_edges[0].2);
+        for blk in out_blocks {
+            replace_iv_in_block(state, blk, counter.iv, sib.iv, sib_init, cnt_init);
+        }
+        for inst in chain {
+            if let Some(blk) = state.func.insts[inst.index()]
+                .result
+                .and_then(|r| state.def_blocks[r.index()])
+            {
+                state.func.blocks[blk.index()].insts.retain(|&i| i != inst);
+            }
+            state.func.insts[inst.index()].op = Op::Trap;
+        }
+        state.func.blocks[each.head.index()]
+            .params
+            .remove(counter.iv_idx);
+        for &(pred, arm, _) in edges {
+            if let Some(args) =
+                edge_args_mut(state.func, pred, arm).filter(|args| counter.iv_idx < args.len())
+            {
+                args.remove(counter.iv_idx);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, Binary, CallConv, IntCC, Op, Signature, Type};
+    use crate::{Target, verify};
+
+    #[test]
+    fn retire_exit_counter_removes_secondary_iv_and_materializes_at_exit() {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = crate::ir::Function::new(sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        let head = b.create_block();
+        let body = b.create_block();
+        let found = b.create_block();
+        let done = b.create_block();
+        let ptr0 = b.append_block_param(entry, Type::I64);
+        let end = b.append_block_param(entry, Type::I64);
+        let ptr = b.append_block_param(head, Type::I64);
+        let idx = b.append_block_param(head, Type::I64);
+        b.switch_to_block(entry);
+        let zero = b.ins().iconst(Type::I64, 0);
+        b.ins().jump(head, &[ptr0, zero]);
+        b.switch_to_block(head);
+        let at_end = b.ins().icmp(IntCC::Equal, ptr, end);
+        b.ins().brif(at_end, done, &[], body, &[]);
+        b.switch_to_block(body);
+        let byte = b.ins().load(Type::I8, ptr, 0);
+        let z8 = b.ins().iconst(Type::I8, 0);
+        let hit = b.ins().icmp(IntCC::NotEqual, byte, z8);
+        let one = b.ins().iconst(Type::I64, 1);
+        let next_ptr = b.ins().iadd(ptr, one);
+        let next_idx = b.ins().iadd(idx, one);
+        b.ins().brif(hit, found, &[], head, &[next_ptr, next_idx]);
+        b.switch_to_block(found);
+        b.ins().return_(&[idx]);
+        b.switch_to_block(done);
+        let neg = b.ins().iconst(Type::I64, -1);
+        b.ins().return_(&[neg]);
+        func.entry = Some(entry);
+
+        let domain = crate::lsr::run(&mut func);
+        assert!(!domain.is_empty());
+        assert_eq!(func.blocks[head.index()].params.len(), 1);
+        assert!(
+            func.blocks[found.index()]
+                .insts
+                .iter()
+                .any(|&i| matches!(func.insts[i.index()].op, Op::Binary(Binary::Isub, ..)))
+        );
+        verify::verify(&func, &Target::host()).unwrap();
+    }
+}

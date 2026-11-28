@@ -219,8 +219,8 @@ impl Pass {
         }
     }
 
-    fn rollback(&mut self, mark: usize) {
-        for (index, old) in self.undo.drain(..).rev() {
+    fn rollback(&mut self, mark: usize, undo_mark: usize) {
+        for (index, old) in self.undo.drain(undo_mark..).rev() {
             self.subst[index as usize] = old;
         }
         self.fresh.rollback(mark);
@@ -482,7 +482,36 @@ pub(super) fn promote(func: &mut Function, entry: Block, scan: Scan) -> bool {
         if pass.scan.escaped[slot] {
             continue;
         }
-        for idx in 0..pass.scan.slot_vars[slot].len() {
+        promote_slot(&mut pass, func, slot);
+    }
+    let changed = pass.promoted_vars.iter().any(|&p| p);
+    pass.finish(func, entry);
+    changed
+}
+
+const MAX_SLOT_BLOCK_PHIS: usize = 10;
+
+fn slot_exceeds_phi_cap(builds: &[(usize, Build)]) -> bool {
+    let mut counts: Vec<(Block, usize)> = Vec::new();
+    for (_, build) in builds {
+        for phi in &build.phis {
+            if let Some((_, n)) = counts.iter_mut().find(|(b, _)| *b == phi.block) {
+                *n += 1;
+                if *n > MAX_SLOT_BLOCK_PHIS {
+                    return true;
+                }
+            } else {
+                counts.push((phi.block, 1));
+            }
+        }
+    }
+    false
+}
+
+fn promote_slot(pass: &mut Pass, func: &mut Function, slot: usize) {
+    let var_count = pass.scan.slot_vars[slot].len();
+    if var_count <= MAX_SLOT_BLOCK_PHIS {
+        for idx in 0..var_count {
             let var = pass.scan.slot_vars[slot][idx];
             if !pass.scan.var_promotable(slot, var) {
                 continue;
@@ -490,11 +519,91 @@ pub(super) fn promote(func: &mut Function, entry: Block, scan: Scan) -> bool {
             let mark = pass.fresh.types.len();
             match pass.build_var(var) {
                 Some(build) => pass.apply_var(func, var, build),
-                None => pass.rollback(mark),
+                None => pass.rollback(mark, 0),
             }
         }
+        return;
     }
-    let changed = pass.promoted_vars.iter().any(|&p| p);
-    pass.finish(func, entry);
-    changed
+    let slot_mark = pass.fresh.types.len();
+    let mut builds = Vec::with_capacity(var_count);
+    for idx in 0..var_count {
+        let var = pass.scan.slot_vars[slot][idx];
+        if !pass.scan.var_promotable(slot, var) {
+            continue;
+        }
+        let mark = pass.fresh.types.len();
+        let undo_mark = pass.undo.len();
+        match pass.build_var(var) {
+            Some(build) => builds.push((var, build)),
+            None => pass.rollback(mark, undo_mark),
+        }
+    }
+    if slot_exceeds_phi_cap(&builds) {
+        pass.rollback(slot_mark, 0);
+        return;
+    }
+    for (var, build) in builds {
+        pass.apply_var(func, var, build);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, CallConv, Signature, Type};
+    use crate::promote::{Moves, step};
+    use crate::{Effort, Target, verify};
+
+    fn build_diamond_slot(fields: u32) -> crate::ir::Function {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I8));
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = crate::ir::Function::new(sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        let left = b.create_block();
+        let right = b.create_block();
+        let join = b.create_block();
+        let cond = b.append_block_param(entry, Type::I8);
+        b.switch_to_block(entry);
+        let slot = b.create_stack_slot(fields * 8, 8);
+        b.ins().brif(cond, left, &[], right, &[]);
+        b.switch_to_block(left);
+        for i in 0..fields {
+            let v = b.ins().iconst(Type::I64, i64::from(i + 1));
+            b.ins().stack_store(v, slot, (i * 8) as i32);
+        }
+        b.ins().jump(join, &[]);
+        b.switch_to_block(right);
+        for i in 0..fields {
+            let v = b.ins().iconst(Type::I64, i64::from(i + 100));
+            b.ins().stack_store(v, slot, (i * 8) as i32);
+        }
+        b.ins().jump(join, &[]);
+        b.switch_to_block(join);
+        let mut sum = b.ins().iconst(Type::I64, 0);
+        for i in 0..fields {
+            let v = b.ins().stack_load(Type::I64, slot, (i * 8) as i32);
+            sum = b.ins().iadd(sum, v);
+        }
+        b.ins().return_(&[sum]);
+        func.entry = Some(entry);
+        func
+    }
+
+    #[test]
+    fn slot_phi_cap_skips_wide_join_slot_and_promotes_narrow_slot() {
+        let mut wide = build_diamond_slot(12);
+        step(&mut wide, Moves::Split, Effort::Full);
+        assert!(
+            wide.blocks[3].params.is_empty(),
+            "expected wide 12-field slot not to create 12 join phis"
+        );
+        verify::verify(&wide, &Target::host()).unwrap();
+
+        let mut narrow = build_diamond_slot(8);
+        step(&mut narrow, Moves::Split, Effort::Full);
+        assert_eq!(narrow.blocks[3].params.len(), 8);
+        verify::verify(&narrow, &Target::host()).unwrap();
+    }
 }

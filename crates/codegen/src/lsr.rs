@@ -7,7 +7,7 @@ mod analyze;
 mod lftr;
 
 use analyze::{Group, IvInfo, collect_groups, collect_head_edges, collect_ivs, plan_lftr_for_iv};
-use lftr::retire_counter;
+use lftr::{retire_counter, retire_exit_counter};
 
 /// Outgoing control-flow arm on a predecessor edge.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,8 +279,11 @@ fn rewrite_loop(state: &mut State<'_>, each: &Loop) -> bool {
         return false;
     };
     let mut ivs = collect_ivs(state, each, &edges);
-    let retired = retire_counter(state, each, &edges, &ivs);
-    if retired {
+    let mut retired = false;
+    while retire_counter(state, each, &edges, &ivs)
+        || retire_exit_counter(state, each, &edges, &ivs)
+    {
+        retired = true;
         ivs = collect_ivs(state, each, &edges);
     }
     if ivs.is_empty() {
