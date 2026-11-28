@@ -60,7 +60,26 @@ impl Edges {
             ends: Vec::with_capacity(blocks),
         };
         for b in 0..blocks {
-            edges.targets.extend(func.successors(Block(b as u32)));
+            if let Some(op) = func.last(Block(b as u32)) {
+                match op {
+                    Op::Jump(target, _) => edges.targets.push(*target),
+                    Op::Brif(_, then, _, otherwise, _) => {
+                        edges.targets.push(*then);
+                        edges.targets.push(*otherwise);
+                    }
+                    Op::TryCall {
+                        normal, handler, ..
+                    } => {
+                        edges.targets.push(*normal);
+                        edges.targets.push(*handler);
+                    }
+                    Op::BrTable(_, default, targets) => {
+                        edges.targets.push(*default);
+                        edges.targets.extend_from_slice(targets);
+                    }
+                    _ => {}
+                }
+            }
             edges.ends.push(edges.targets.len() as u32);
         }
         edges
@@ -124,7 +143,8 @@ fn order<I: Iterator<Item = Block>>(
         return (Vec::new(), seen);
     }
     let mut post = Vec::with_capacity(blocks);
-    let mut stack = vec![(entry, successors(entry))];
+    let mut stack = Vec::with_capacity(blocks.min(64));
+    stack.push((entry, successors(entry)));
     seen[entry.index()] = true;
     while let Some((block, targets)) = stack.last_mut() {
         match targets.next() {

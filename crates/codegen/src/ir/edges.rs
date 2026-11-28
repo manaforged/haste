@@ -81,19 +81,48 @@ impl FloatCC {
     }
 }
 
+pub(crate) enum Targets<'a> {
+    None,
+    One(Block),
+    Two(Block, Block),
+    Table(Option<Block>, std::slice::Iter<'a, Block>),
+}
+
+impl Iterator for Targets<'_> {
+    type Item = Block;
+
+    #[inline]
+    fn next(&mut self) -> Option<Block> {
+        match self {
+            Self::None => None,
+            Self::One(a) => {
+                let out = *a;
+                *self = Self::None;
+                Some(out)
+            }
+            Self::Two(a, b) => {
+                let (first, second) = (*a, *b);
+                *self = Self::One(second);
+                Some(first)
+            }
+            Self::Table(default, rest) => default.take().or_else(|| rest.next().copied()),
+        }
+    }
+}
+
 impl Op {
     /// Every block this instruction can go to.
-    pub(crate) fn targets(&self) -> impl Iterator<Item = Block> + '_ {
-        let (first, second, slice) = match self {
-            Op::Jump(block, _) => (Some(*block), None, &[][..]),
-            Op::Brif(_, then, _, otherwise, _) => (Some(*then), Some(*otherwise), &[][..]),
-            Op::BrTable(_, default, targets) => (Some(*default), None, &targets[..]),
+    #[inline]
+    pub(crate) fn targets(&self) -> Targets<'_> {
+        match self {
+            Op::Jump(block, _) => Targets::One(*block),
+            Op::Brif(_, then, _, otherwise, _) => Targets::Two(*then, *otherwise),
+            Op::BrTable(_, default, targets) => Targets::Table(Some(*default), targets.iter()),
             Op::TryCall {
                 normal, handler, ..
-            } => (Some(*normal), Some(*handler), &[][..]),
-            _ => (None, None, &[][..]),
-        };
-        first.into_iter().chain(second).chain(slice.iter().copied())
+            } => Targets::Two(*normal, *handler),
+            _ => Targets::None,
+        }
     }
 
     /// Replaces every block this instruction can go to with `f` of it.

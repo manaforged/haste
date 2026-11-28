@@ -24,7 +24,7 @@ pub(super) const fn kind_bit(kind: RelKind) -> u8 {
 }
 
 #[inline]
-fn val_bit(v: Value) -> u128 {
+pub(super) fn val_bit(v: Value) -> u128 {
     1_u128 << (v.index() & 127)
 }
 
@@ -107,28 +107,6 @@ fn push_seen<const N: usize>(
     true
 }
 
-pub(super) fn rel_step(
-    r: Rel,
-    cur: Value,
-    ty: Type,
-    (strict_k, weak_k): (RelKind, RelKind),
-) -> Option<(Value, bool)> {
-    if r.ty != ty {
-        return None;
-    }
-    if r.kind == RelKind::Eq && r.lhs == cur {
-        Some((r.rhs, false))
-    } else if r.kind == RelKind::Eq && r.rhs == cur {
-        Some((r.lhs, false))
-    } else if r.lhs == cur && r.kind == strict_k {
-        Some((r.rhs, true))
-    } else if r.lhs == cur && r.kind == weak_k {
-        Some((r.rhs, false))
-    } else {
-        None
-    }
-}
-
 pub(super) fn rel_of(cc: IntCC, x: Value, y: Value) -> (RelKind, Value, Value) {
     match cc {
         IntCC::Equal => (RelKind::Eq, x, y),
@@ -152,6 +130,7 @@ pub(super) struct Path {
     fact_mask: u128,
     rels: Vec<Rel>,
     rel_kinds: u8,
+    kind_masks: [u64; 6],
     rel_src_mask: u128,
     rel_dst_mask: u128,
     no_wrap_adds: Vec<(Value, Value)>,
@@ -233,6 +212,18 @@ impl Path {
         &self.rels
     }
 
+    #[inline]
+    pub(super) fn kind_mask(&self, kinds: (RelKind, RelKind)) -> u64 {
+        self.kind_masks[RelKind::Eq as usize]
+            | self.kind_masks[kinds.0 as usize]
+            | self.kind_masks[kinds.1 as usize]
+    }
+
+    #[inline]
+    pub(super) fn ne_mask(&self) -> u64 {
+        self.kind_masks[RelKind::Ne as usize]
+    }
+
     /// Whether any symbolic relation or no-wrap sum is recorded here.
     #[inline]
     pub(super) fn has_rels(&self) -> bool {
@@ -250,13 +241,37 @@ impl Path {
             .map(|pos| &self.fact_data[pos])
     }
 
+    #[inline]
+    pub(super) fn bounds(&self, ranges: &Ranges, value: Value) -> (u64, u64) {
+        match self.get(value) {
+            Some(fact) => (fact.lo, fact.hi),
+            None => ranges.bounds(value),
+        }
+    }
+
+    #[inline]
+    pub(super) fn exact(&self, ranges: &Ranges, value: Value) -> Option<u64> {
+        let (lo, hi) = self.bounds(ranges, value);
+        (lo == hi).then_some(lo)
+    }
+
+    #[inline]
+    pub(super) fn admits(&self, ranges: &Ranges, value: Value, k: u64) -> bool {
+        match self.get(value) {
+            Some(fact) => fact.admits(k),
+            None => {
+                let (lo, hi) = ranges.bounds(value);
+                (lo..=hi).contains(&k)
+            }
+        }
+    }
+
     /// Everything known about `value` here: its definition's range and the path's facts.
     #[inline]
     pub(super) fn fact(&self, ranges: &Ranges, value: Value) -> Fact {
-        let defined = ranges.of(value);
         match self.get(value) {
-            Some(fact) => defined.meet(fact),
-            None => defined,
+            Some(fact) => fact.clone(),
+            None => ranges.of(value),
         }
     }
 
@@ -266,7 +281,12 @@ impl Path {
         if cur.subsumes(&fact) {
             return false;
         }
-        let merged = cur.meet(&fact);
+        let raw = cur.meet(&fact);
+        let merged = if raw.has_not() {
+            ranges.of(value).meet(&raw)
+        } else {
+            raw
+        };
         let bit = val_bit(value);
         if self.fact_mask & bit != 0
             && let Some(pos) = self.fact_vals.iter().position(|&at| at == value)
@@ -297,8 +317,10 @@ impl Path {
                 self.rels.push(rel);
                 self.rebuild_rel_masks();
             } else {
+                let idx = self.rels.len();
                 self.rels.push(rel);
                 self.rel_kinds |= kind_bit(rel.kind);
+                self.kind_masks[rel.kind as usize] |= 1_u64 << idx;
                 self.note_rel_masks(rel);
             }
             self.uppers.clear();
@@ -318,11 +340,13 @@ impl Path {
 
     fn rebuild_rel_masks(&mut self) {
         self.rel_kinds = 0;
+        self.kind_masks = [0; 6];
         self.rel_src_mask = 0;
         self.rel_dst_mask = 0;
         for i in 0..self.rels.len() {
             let r = self.rels[i];
             self.rel_kinds |= kind_bit(r.kind);
+            self.kind_masks[r.kind as usize] |= 1_u64 << i;
             self.note_rel_masks(r);
         }
     }
@@ -382,9 +406,7 @@ impl Path {
             }
             Some(&Op::Binary(Binary::Bxor, a, b)) => {
                 for (inner, mask) in [(a, b), (b, a)] {
-                    if self.fact(ranges, mask).exact() == Some(1)
-                        && self.fact(ranges, inner).hi <= 1
-                    {
+                    if self.exact(ranges, mask) == Some(1) && self.bounds(ranges, inner).1 <= 1 {
                         self.assume_depth(func, ranges, inner, !taken, depth + 1);
                         break;
                     }
@@ -405,7 +427,7 @@ impl Path {
                         self.no_wrap_adds.push(pair);
                         self.uppers.clear();
                     }
-                    if let Some(k) = self.fact(ranges, y).exact() {
+                    if let Some(k) = self.exact(ranges, y) {
                         self.add_with_backprop(
                             func,
                             ranges,
@@ -414,7 +436,7 @@ impl Path {
                             0,
                         );
                     }
-                    if let Some(k) = self.fact(ranges, x).exact() {
+                    if let Some(k) = self.exact(ranges, x) {
                         self.add_with_backprop(
                             func,
                             ranges,
@@ -436,16 +458,16 @@ impl Path {
                             ty: op_ty,
                         });
                     }
-                    let fy = self.fact(ranges, y);
+                    let (fy_lo, _) = self.bounds(ranges, y);
                     self.add_with_backprop(
                         func,
                         ranges,
                         x,
-                        Fact::range(fy.lo, op_ty.unsigned_max()),
+                        Fact::range(fy_lo, op_ty.unsigned_max()),
                         0,
                     );
-                    let fx = self.fact(ranges, x);
-                    self.add_with_backprop(func, ranges, y, Fact::range(0, fx.hi), 0);
+                    let (_, fx_hi) = self.bounds(ranges, x);
+                    self.add_with_backprop(func, ranges, y, Fact::range(0, fx_hi), 0);
                 }
             }
             _ => {}
@@ -483,27 +505,34 @@ impl Path {
 
     #[inline]
     pub(super) fn steps_from(&self, ty: Type, start: Value, kinds: (RelKind, RelKind)) -> bool {
-        let needed = kind_bit(kinds.0) | kind_bit(kinds.1) | kind_bit(RelKind::Eq);
-        if self.rel_kinds & needed == 0 || self.rel_src_mask & val_bit(start) == 0 {
+        if self.rel_src_mask & val_bit(start) == 0 {
             return false;
         }
-        self.rels
-            .iter()
-            .any(|&r| rel_step(r, start, ty, kinds).is_some())
+        let mut m = self.kind_mask(kinds);
+        while m != 0 {
+            let r = self.rels[m.trailing_zeros() as usize];
+            m &= m - 1;
+            if r.ty == ty && (r.lhs == start || (r.kind == RelKind::Eq && r.rhs == start)) {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
     pub(super) fn steps_into(&self, ty: Type, target: Value, kinds: (RelKind, RelKind)) -> bool {
-        let needed = kind_bit(kinds.0) | kind_bit(kinds.1) | kind_bit(RelKind::Eq);
-        if self.rel_kinds & needed == 0 || self.rel_dst_mask & val_bit(target) == 0 {
+        if self.rel_dst_mask & val_bit(target) == 0 {
             return false;
         }
-        self.rels.iter().any(|&r| {
-            r.ty == ty
-                && ((r.rhs == target
-                    && (r.kind == RelKind::Eq || r.kind == kinds.0 || r.kind == kinds.1))
-                    || (r.lhs == target && r.kind == RelKind::Eq))
-        })
+        let mut m = self.kind_mask(kinds);
+        while m != 0 {
+            let r = self.rels[m.trailing_zeros() as usize];
+            m &= m - 1;
+            if r.ty == ty && (r.rhs == target || (r.kind == RelKind::Eq && r.lhs == target)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn reaches(
@@ -519,8 +548,11 @@ impl Path {
 
     fn active_rel_mask(&self, ty: Type, kinds: (RelKind, RelKind)) -> u64 {
         let mut active = 0_u64;
-        for (pos, &r) in self.rels.iter().enumerate() {
-            if r.ty == ty && (r.kind == RelKind::Eq || r.kind == kinds.0 || r.kind == kinds.1) {
+        let mut m = self.kind_mask(kinds);
+        while m != 0 {
+            let pos = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.rels[pos].ty == ty {
                 active |= 1_u64 << pos;
             }
         }
@@ -617,16 +649,16 @@ impl Path {
         let mut active = 0_u64;
         let mut has_into = false;
         let mut hit = None;
-        for (pos, &r) in self.rels.iter().enumerate() {
+        let mut km = self.kind_mask(kinds);
+        while km != 0 {
+            let pos = km.trailing_zeros() as usize;
+            km &= km - 1;
+            let r = self.rels[pos];
             if r.ty != ty {
                 continue;
             }
-            let is_eq = r.kind == RelKind::Eq;
-            if !is_eq && r.kind != kinds.0 && r.kind != kinds.1 {
-                continue;
-            }
             active |= 1_u64 << pos;
-            if r.rhs == target || (is_eq && r.lhs == target) {
+            if r.rhs == target || (r.kind == RelKind::Eq && r.lhs == target) {
                 has_into = true;
             }
             let Some((next, step_strict)) = rel_step_matching(r, start, kinds.0) else {

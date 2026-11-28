@@ -56,6 +56,11 @@ impl Fact {
         (self.lo == self.hi).then_some(self.lo)
     }
 
+    #[inline]
+    pub(super) fn has_not(&self) -> bool {
+        !self.not.is_empty()
+    }
+
     /// Whether `self` already implies every constraint in `other`.
     #[inline]
     pub(super) fn subsumes(&self, other: &Fact) -> bool {

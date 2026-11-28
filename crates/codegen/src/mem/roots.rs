@@ -33,11 +33,57 @@ impl TrackRoot {
 }
 
 pub(super) fn slot_addresses(func: &Function) -> Vec<Option<(StackSlot, i32)>> {
-    func.slot_offsets(|_| None)
-        .0
-        .into_iter()
-        .map(|entry| entry.and_then(|(slot, off)| i32::try_from(off).ok().map(|o| (slot, o))))
-        .collect()
+    let mut addrs = vec![None; func.types.len()];
+    if func.slots.is_empty() {
+        return addrs;
+    }
+    let mut has_addr = false;
+    let mut adds = Vec::new();
+    let mut const_list = Vec::new();
+    for block in &func.blocks {
+        for &inst in &block.insts {
+            let data = &func.insts[inst.index()];
+            let Some(result) = data.result else { continue };
+            match &data.op {
+                Op::StackAddr(slot, offset) => {
+                    addrs[result.index()] = Some((*slot, *offset));
+                    has_addr = true;
+                }
+                Op::Binary(Binary::Iadd, x, c) => adds.push((result, *x, *c)),
+                Op::Const(imm) => const_list.push((result, *imm)),
+                _ => {}
+            }
+        }
+    }
+    if !has_addr || adds.is_empty() || const_list.is_empty() {
+        return addrs;
+    }
+    let mut consts = vec![None; func.types.len()];
+    for (v, imm) in const_list {
+        consts[v.index()] = Some(imm);
+    }
+    loop {
+        let before = adds.len();
+        adds.retain(|&(result, x, c)| {
+            let Some(((slot, base), imm)) = addrs[x.index()]
+                .zip(consts[c.index()])
+                .or_else(|| addrs[c.index()].zip(consts[x.index()]))
+            else {
+                return true;
+            };
+            let Some(offset) = i64::from(base)
+                .checked_add(imm)
+                .and_then(|o| i32::try_from(o).ok())
+            else {
+                return true;
+            };
+            addrs[result.index()] = Some((slot, offset));
+            false
+        });
+        if adds.len() == before {
+            return addrs;
+        }
+    }
 }
 
 fn step_track(op: &Op, ty: Type, tracked: &[TrackRoot]) -> TrackRoot {

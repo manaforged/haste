@@ -17,20 +17,40 @@ pub(crate) use unused::prune;
 pub(super) struct Fold {
     pub(super) consts: Vec<Option<i64>>,
     pub(super) subst: Vec<Value>,
+    pub(super) has_subst: bool,
     pub(super) incoming: Vec<Option<Value>>,
     pub(super) mixed: Vec<bool>,
     pub(super) defs: Vec<Option<Inst>>,
 }
 
 impl Fold {
+    #[inline]
     pub(super) fn find(&self, value: Value) -> Value {
-        if value.index() < self.subst.len() {
+        if self.has_subst && value.index() < self.subst.len() {
             crate::merge::find(&self.subst, value)
         } else {
             value
         }
     }
 
+    #[inline]
+    pub(super) fn set_subst(&mut self, from: Value, to: Value) {
+        if from == to {
+            return;
+        }
+        if !self.has_subst {
+            self.subst = (0..self.consts.len() as u32).map(Value).collect();
+            self.has_subst = true;
+        }
+        self.subst[from.index()] = to;
+    }
+
+    #[inline]
+    pub(super) fn is_unsubstituted(&self, v: Value) -> bool {
+        !self.has_subst || self.subst[v.index()] == v
+    }
+
+    #[inline]
     pub(super) fn known(&self, value: Value) -> Option<i64> {
         self.consts.get(self.find(value).index()).copied().flatten()
     }
@@ -44,7 +64,8 @@ impl Fold {
     }
 
     fn evaluate(&self, func: &Function, at: Before, op: &Op, ty: Type) -> Option<i64> {
-        evaluate_wrapped(func, op, ty, &|value| self.known(value)).or_else(|| match *op {
+        eval::evaluate_wrapped_inline(func, op, ty, |value| self.known(value)).or_else(|| match *op
+        {
             Op::Binary(op, x, y) if ty.is_small_int() => self
                 .absorbed(op, ty, x, y)
                 .map(|v| extend(v, ty, true))
@@ -64,14 +85,20 @@ impl Fold {
                         })
                     })?
                 }),
-            Op::Icmp(cc, x, y) => crate::algebra::non_null_cmp(
-                func,
-                &|v| self.def_inst(v),
-                &|v| self.known(v),
-                at,
-                (cc, x, y),
-            )
-            .map(i64::from),
+            Op::Icmp(cc, x, y) => {
+                if self.known(x).is_none() && self.known(y).is_none() {
+                    None
+                } else {
+                    crate::algebra::non_null_cmp(
+                        func,
+                        &|v| self.def_inst(v),
+                        &|v| self.known(v),
+                        at,
+                        (cc, x, y),
+                    )
+                    .map(i64::from)
+                }
+            }
             Op::Load(addr, off) if !func.rodata_bytes.is_empty() && ty.is_small_int() => {
                 self.rodata_load(func, ty, addr, off)
             }
@@ -266,7 +293,7 @@ impl Fold {
                 let data = &func.insts[inst.index()];
                 let Some(result) = data
                     .result
-                    .filter(|r| self.subst[r.index()] == *r && self.consts[r.index()].is_none())
+                    .filter(|r| self.is_unsubstituted(*r) && self.consts[r.index()].is_none())
                 else {
                     continue;
                 };
@@ -298,7 +325,7 @@ impl Fold {
                 if let Some(imm) = self.evaluate(func, at, &data.op, ty) {
                     self.consts[result.index()] = Some(imm);
                 } else if let Some(v) = self.identity(func, &data.op, ty) {
-                    self.subst[result.index()] = v;
+                    self.set_subst(result, v);
                 }
             }
         }
@@ -362,11 +389,37 @@ fn fold_select_op(func: &Function, fold: &Fold, c: Value, x: Value, y: Value) ->
 
 fn rewrite_folded_inst(func: &mut Function, fold: &Fold, inst: Inst) -> bool {
     let mut changed = false;
-    func.insts[inst.index()].op.map_operands(|v| {
-        let n = fold.find(v);
-        changed |= n != v;
-        n
-    });
+    if fold.has_subst {
+        func.insts[inst.index()].op.map_operands(|v| {
+            let n = fold.find(v);
+            changed |= n != v;
+            n
+        });
+    } else if matches!(
+        func.insts[inst.index()].op,
+        Op::Const(_)
+            | Op::Jump(..)
+            | Op::Brif(..)
+            | Op::BrTable(..)
+            | Op::Return(_)
+            | Op::Trap
+            | Op::Trapz(_)
+            | Op::Assume(_)
+            | Op::Store(..)
+            | Op::StackStore(..)
+            | Op::StackLoad(..)
+            | Op::StackAddr(..)
+            | Op::Symbol(_)
+            | Op::SlotAddr(_)
+            | Op::Runtime(_)
+            | Op::Call { .. }
+            | Op::TryCall { .. }
+            | Op::Move(..)
+            | Op::Copy(..)
+            | Op::Fence(_)
+    ) {
+        return false;
+    }
     let replacement = match func.insts[inst.index()].op {
         Op::Binary(Binary::Fmul, x, y) if crate::algebra::is_float_two(func, &fold.defs, y) => {
             Some(Op::Binary(Binary::Fadd, x, x))
@@ -409,12 +462,14 @@ fn settle_cfg_and_params(
     fold: &mut Fold,
     entry: Block,
     effort: crate::Effort,
+    run_facts: bool,
     pinned: &[bool],
 ) -> (bool, bool) {
     let (mut reachable, mut changed, mut cfg_changed) = (Vec::new(), false, false);
     loop {
         fold.constants(func);
-        let settled = effort == crate::Effort::Full
+        let settled = run_facts
+            && effort == crate::Effort::Full
             && reachable.is_empty()
             && crate::facts::settle(func, &fold.defs, &mut fold.consts);
         let mut branched = settled | fold.branches(func) | fold.thread(func, pinned);
@@ -458,22 +513,30 @@ pub(crate) fn table_target(index: u64, default: Block, targets: &[Block]) -> Blo
 }
 
 /// Folds constants, identities and branches on them, settles the compares, traps and branches the facts on each path decide when `effort` is full, empties blocks no path reaches, replaces block parameters every edge agrees on, drops dead pure instructions, and threads the edges through the blocks that leaves holding only a jump; returns the invalidated IR domain.
-pub(crate) fn run(func: &mut Function, effort: crate::Effort) -> Domain {
+pub(crate) fn run_with_facts(
+    func: &mut Function,
+    effort: crate::Effort,
+    run_facts: bool,
+) -> Domain {
     let Some(entry) = func.entry else {
         return Domain::NONE;
     };
     let count = func.types.len();
     let mut fold = Fold {
         consts: vec![None; count],
-        subst: (0..count as u32).map(Value).collect(),
+        subst: Vec::new(),
+        has_subst: false,
         incoming: Vec::new(),
         mixed: Vec::new(),
         defs: defs(func),
     };
     let pinned = unused::pinned(func, entry);
     let (mut changed, mut cfg_changed) =
-        settle_cfg_and_params(func, &mut fold, entry, effort, &pinned);
-    let (dropped_params, mut body_changed) = (unused::drop_params(func, &fold.subst), false);
+        settle_cfg_and_params(func, &mut fold, entry, effort, run_facts, &pinned);
+    let (dropped_params, mut body_changed) = (
+        fold.has_subst && unused::drop_params(func, &fold.subst),
+        false,
+    );
     for b in 0..func.blocks.len() {
         for idx in 0..func.blocks[b].insts.len() {
             body_changed |= rewrite_folded_inst(func, &fold, func.blocks[b].insts[idx]);
@@ -485,7 +548,8 @@ pub(crate) fn run(func: &mut Function, effort: crate::Effort) -> Domain {
             | crate::algebra::invert(func)
             | vector::fold_bitcast_loads(func, &fold.defs);
     }
-    body_changed |= unused::run(func, &pinned) | unused::dead(func);
+    let zeros = func.thread_cell_zeros();
+    body_changed |= unused::run_with(func, &pinned, &zeros) | unused::dead_with(func, &zeros);
     (changed, cfg_changed) = (
         changed | body_changed,
         cfg_changed | (func.cfg_rev != rev_before),

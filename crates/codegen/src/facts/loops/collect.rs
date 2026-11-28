@@ -1,6 +1,8 @@
 use crate::cfg::{Cfg, Loop};
 use crate::ir::{Binary, Block, Function, IntCC, Op, Type, Value};
 
+use std::rc::Rc;
+
 use super::super::rel::{Path, RelKind};
 use super::super::{Ranges, decide};
 use super::guards::{jump_latch_proves, latch_guards};
@@ -288,7 +290,7 @@ impl Env {
             &Ranges,
             &[Vec<(Block, &[Value])>],
             &[bool],
-            &[Option<Path>],
+            &[Option<Rc<Path>>],
             &std::cell::OnceCell<Vec<Option<Block>>>,
         ),
         each: &Loop,
@@ -336,7 +338,7 @@ impl Env {
         cfg: &Cfg,
         ranges: &Ranges,
         incoming: &[Vec<(Block, &'e [Value])>],
-        exits: &[Option<Path>],
+        exits: &[Option<Rc<Path>>],
         each: &Loop,
     ) -> Option<(Vec<OutsideEdge<'e>>, Vec<InsideEdge<'e>>)> {
         let dom_exit = cfg
@@ -345,7 +347,7 @@ impl Env {
             .copied()
             .flatten()
             .filter(|&d| d != each.head)
-            .and_then(|d| exits.get(d.index()).and_then(Option::as_ref));
+            .and_then(|d| exits.get(d.index()).and_then(Option::as_deref));
         let (mut outside, mut inside) = (Vec::new(), Vec::new());
         for &(pred, args) in &incoming[each.head.index()] {
             if !cfg.reachable.get(pred.index()).copied().unwrap_or(false) {
@@ -354,7 +356,8 @@ impl Env {
             if each.body.get(pred.index()).copied().unwrap_or(false) {
                 let (gp, ge) = latch_guards(func, cfg, ranges, self, each, pred, dom_exit);
                 inside.push((pred, gp, ge, args));
-            } else if let Some(mut p) = exits[pred.index()].clone() {
+            } else if let Some(rc) = exits[pred.index()].as_ref() {
+                let mut p = (**rc).clone();
                 p.follow(func, ranges, pred, each.head);
                 outside.push((p, args));
             } else {

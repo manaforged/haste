@@ -164,6 +164,40 @@ static FULL_RULES: &[Rule] = &[
         reads: Domain::CFG.union(Domain::VALUES),
     },
 ];
+static INLINE_RULES: &[Rule] = &[
+    Rule {
+        pass: Pass::Fill,
+        reads: Domain::CFG.union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::Promote,
+        reads: Domain::CFG.union(Domain::MEM).union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::Fold,
+        reads: Domain::VALUES.union(Domain::CFG),
+    },
+    Rule {
+        pass: Pass::Merge,
+        reads: Domain::CFG.union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::Loads,
+        reads: Domain::CFG.union(Domain::MEM).union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::Cse,
+        reads: Domain::CFG.union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::Thread,
+        reads: Domain::CFG.union(Domain::VALUES),
+    },
+    Rule {
+        pass: Pass::IfConv,
+        reads: Domain::CFG.union(Domain::VALUES),
+    },
+];
 static FULL_FINISH: &[Pass] = &[Pass::Switch, Pass::Returns, Pass::TailRec];
 static INLINE_FINISH: &[Pass] = &[Pass::Returns];
 
@@ -183,7 +217,11 @@ fn run_pass(
     let start = tracing.then(Instant::now);
     let changed = match pass {
         Pass::Fill => fill::run(func),
-        Pass::Fold => fold::run(func, effort),
+        Pass::Fold => {
+            let run_facts = effort == Effort::Full
+                && (moves != promote::Moves::Guided || is_small_template(func));
+            fold::run_with_facts(func, effort, run_facts)
+        }
         Pass::Merge => merge::run(func),
         Pass::Promote => {
             let did = promote::step(func, moves, effort);
@@ -233,6 +271,7 @@ struct PassState {
     fold_clean: bool,
     merge_clean: bool,
     fill_clean: bool,
+    has_fill: Option<bool>,
     loops_rev: Option<u32>,
     has_loops: bool,
 }
@@ -243,9 +282,23 @@ impl PassState {
             fold_clean: false,
             merge_clean: false,
             fill_clean: false,
+            has_fill: None,
             loops_rev: None,
             has_loops: false,
         }
+    }
+
+    fn has_fill_op(&mut self, func: &Function) -> bool {
+        *self.has_fill.get_or_insert_with(|| {
+            has_live_op(func, |op| {
+                matches!(
+                    op,
+                    Op::Runtime(
+                        crate::reloc::RuntimeSymbol::Memset | crate::reloc::RuntimeSymbol::Memcmp
+                    ) | Op::Copy(..)
+                )
+            })
+        })
     }
 
     fn has_loops(&mut self, func: &Function) -> bool {
@@ -320,18 +373,27 @@ fn detect_loops(func: &Function) -> bool {
     !func.cfg().loops().list.is_empty()
 }
 
-fn should_run(func: &Function, pass: Pass, state: &mut PassState) -> bool {
+fn is_small_template(func: &Function) -> bool {
+    func.blocks.len() <= 64 && func.size() <= 512
+}
+
+fn should_run(func: &Function, pass: Pass, moves: promote::Moves, state: &mut PassState) -> bool {
     let multi = func.blocks.len() > 1;
     match pass {
         Pass::Fold => !state.fold_clean,
         Pass::Merge => multi && !state.merge_clean,
-        Pass::Thread | Pass::IfConv | Pass::Returns => multi,
+        Pass::Returns => multi,
+        Pass::Thread | Pass::IfConv => {
+            multi && (moves != promote::Moves::Guided || is_small_template(func))
+        }
         Pass::Switch => has_live_op(func, |op| {
             matches!(op, Op::Select(..) | Op::Brif(..) | Op::BrTable(..))
         }),
         Pass::Rotate | Pass::Unroll | Pass::Licm | Pass::Lsr => state.has_loops(func),
         Pass::Promote => !func.slots.is_empty(),
-        Pass::Fill | Pass::Cse | Pass::Loads | Pass::TailRec => true,
+        Pass::Fill => state.has_fill_op(func),
+        Pass::Cse | Pass::Loads => moves != promote::Moves::Guided || is_small_template(func),
+        Pass::TailRec => true,
     }
 }
 
@@ -347,10 +409,15 @@ fn mark_dirty(rules: &[Rule], dirty: &mut [Domain; Pass::COUNT], source: Pass, c
 }
 
 fn run_step(func: &mut Function, plan: &Plan, state: &mut PassState, pass: Pass) -> Domain {
-    if !should_run(func, pass, state) {
+    if !should_run(func, pass, plan.moves, state) {
         return Domain::NONE;
     }
-    let changed = run_pass(func, pass, plan.moves, plan.effort, plan.target);
+    let effort = if pass == Pass::Promote && plan.moves == promote::Moves::Guided {
+        Effort::Quick
+    } else {
+        plan.effort
+    };
+    let changed = run_pass(func, pass, plan.moves, effort, plan.target);
     state.after_pass(changed);
     changed
 }
@@ -490,8 +557,8 @@ fn build_plan<'t>(moves: promote::Moves, target: &'t crate::Target) -> Plan<'t> 
             moves,
             effort,
             target,
-            rules: FULL_RULES,
-            budget: 32,
+            rules: INLINE_RULES,
+            budget: 16,
             finish: INLINE_FINISH,
         },
         Effort::Full => Plan {

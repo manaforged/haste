@@ -479,8 +479,9 @@ impl Function {
             .map(|inst| &self.insts[inst.index()].op)
     }
 
-    pub(crate) fn successors(&self, block: Block) -> impl Iterator<Item = Block> + '_ {
-        self.last(block).map(Op::targets).into_iter().flatten()
+    #[inline]
+    pub(crate) fn successors(&self, block: Block) -> edges::Targets<'_> {
+        self.last(block).map_or(edges::Targets::None, Op::targets)
     }
 
     pub(crate) fn jump_target(&self, mut block: Block) -> Block {
@@ -569,10 +570,13 @@ impl Function {
 
     pub(crate) fn use_counts(&self) -> Vec<u32> {
         let mut uses = vec![0_u32; self.types.len()];
-        for inst in self.blocks.iter().flat_map(|block| &block.insts) {
-            self.insts[inst.index()]
-                .op
-                .for_operands(|value| uses[value.index()] += 1);
+        let insts = &self.insts;
+        for block in &self.blocks {
+            for &inst in &block.insts {
+                insts[inst.index()]
+                    .op
+                    .for_operands(|value| uses[value.index()] += 1);
+            }
         }
         uses
     }
@@ -587,22 +591,29 @@ impl Function {
         }
         let mut addr_insts = Vec::new();
         let mut adds = Vec::new();
-        for inst in self.blocks.iter().flat_map(|block| &block.insts) {
-            let data = &self.insts[inst.index()];
-            let Some(result) = data.result else { continue };
-            match &data.op {
-                Op::StackAddr(slot, offset) => {
-                    addrs[result.index()] = Some((*slot, i64::from(*offset)));
-                    addr_insts.push((*inst, *slot));
+        let mut const_list = Vec::new();
+        for block in &self.blocks {
+            for &inst in &block.insts {
+                let data = &self.insts[inst.index()];
+                let Some(result) = data.result else { continue };
+                match &data.op {
+                    Op::StackAddr(slot, offset) => {
+                        addrs[result.index()] = Some((*slot, i64::from(*offset)));
+                        addr_insts.push((inst, *slot));
+                    }
+                    Op::Binary(Binary::Iadd, x, c) => adds.push((inst, result, *x, *c)),
+                    Op::Const(imm) => const_list.push((result, *imm)),
+                    _ => {}
                 }
-                Op::Binary(Binary::Iadd, x, c) => adds.push((*inst, result, *x, *c)),
-                _ => {}
             }
         }
         if addr_insts.is_empty() || adds.is_empty() {
             return (addrs, addr_insts);
         }
-        let consts = self.const_values();
+        let mut consts = vec![None; self.types.len()];
+        for (v, imm) in const_list {
+            consts[v.index()] = Some(imm);
+        }
         loop {
             let before = adds.len();
             adds.retain(|&(inst, result, x, c)| {

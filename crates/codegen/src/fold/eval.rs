@@ -142,10 +142,11 @@ pub(crate) fn fits(op: Binary, signed: bool, ty: Type, (x, y): (i64, i64)) -> Op
 }
 
 /// `op` on small integers when `known` gives the constants it reads.
-pub(crate) fn evaluate(
+#[inline]
+pub(super) fn evaluate_inline(
     func: &Function,
     op: &Op,
-    known: &dyn Fn(Value) -> Option<i64>,
+    known: impl Fn(Value) -> Option<i64>,
 ) -> Option<i64> {
     let (Op::Unary(_, x)
     | Op::Binary(_, x, _)
@@ -177,20 +178,29 @@ pub(crate) fn evaluate(
     }
 }
 
-/// Evaluates `op` for `ty`, sign-wrapping small-integer results to the canonical `Op::Const` representation.
+#[inline]
+pub(super) fn evaluate_wrapped_inline(
+    func: &Function,
+    op: &Op,
+    ty: Type,
+    known: impl Fn(Value) -> Option<i64>,
+) -> Option<i64> {
+    if !ty.is_small_int() {
+        return None;
+    }
+    if let Op::Convert(Convert::NarrowSat { signed }, x) = *op {
+        return vector::narrow_sat(func, ty, signed, x, &known);
+    }
+    evaluate_inline(func, op, known).map(|v| extend(v, ty, true))
+}
+
 pub(crate) fn evaluate_wrapped(
     func: &Function,
     op: &Op,
     ty: Type,
     known: &dyn Fn(Value) -> Option<i64>,
 ) -> Option<i64> {
-    if !ty.is_small_int() {
-        return None;
-    }
-    if let Op::Convert(Convert::NarrowSat { signed }, x) = *op {
-        return vector::narrow_sat(func, ty, signed, x, known);
-    }
-    evaluate(func, op, known).map(|v| extend(v, ty, true))
+    evaluate_wrapped_inline(func, op, ty, known)
 }
 
 fn known_shift_bits(op: Binary, ty: Type, (za, oa): (u64, u64), count: i64) -> (u64, u64) {
