@@ -241,7 +241,7 @@ fn elf_tls_addrs(arch: Arch, plan: &Plan<'_>, thread_slots: u32) -> (u64, u64, u
     if arch != Arch::X64 {
         return (0, 0, 0, 0);
     }
-    let tls = TlsLayout::compute(plan, thread_slots);
+    let tls = TlsLayout::compute(plan, thread_slots, true);
     if tls.total == 0 {
         return (0, 0, 0, 0);
     }
