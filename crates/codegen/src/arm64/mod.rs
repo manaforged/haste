@@ -175,7 +175,7 @@ pub(crate) fn compile(func: &Function, target: &Target) -> Result<Code, String> 
                 &frame,
                 &abi.params,
                 &[FP, LR, IP],
-                |inst, _| crate::frame::is_tail(&tail_calls, inst),
+                |inst, _| !func.save_all_regs && crate::frame::is_tail(&tail_calls, inst),
             )
         })
         .flatten();

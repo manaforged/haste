@@ -117,7 +117,7 @@ pub(in crate::x64) fn compile_with_features(
         classify(sig, abi_kind)
     })?;
     let func = split.as_ref().unwrap_or(func);
-    let (roots, pure_test) = if full {
+    let (roots, pure_test, narrow_byte) = if full {
         let dropped_before = plan.dropped_count();
         let fused = location::fuse(func, &mut plan, &features);
         if plan.dropped_count() != dropped_before {
@@ -127,7 +127,11 @@ pub(in crate::x64) fn compile_with_features(
         }
         fused
     } else {
-        (vec![None; func.types.len()], vec![false; func.types.len()])
+        (
+            vec![None; func.types.len()],
+            vec![false; func.types.len()],
+            vec![false; func.types.len()],
+        )
     };
     let tail_calls = if full {
         crate::frame::find_tail_calls(func, &plan, &abi, &|sig| classify(sig, abi_kind))
@@ -150,15 +154,16 @@ pub(in crate::x64) fn compile_with_features(
                 &abi.params,
                 &FRAME_REGS,
                 |inst, op| {
-                    crate::frame::is_tail(&tail_calls, inst)
-                        || (preserve_tc
-                            && crate::alloc::is_preserved_call_op(
-                                func,
-                                op,
-                                &plan.through,
-                                &plan.locations,
-                                &plan.elided,
-                            ))
+                    !func.save_all_regs
+                        && (crate::frame::is_tail(&tail_calls, inst)
+                            || (preserve_tc
+                                && crate::alloc::is_preserved_call_op(
+                                    func,
+                                    op,
+                                    &plan.through,
+                                    &plan.locations,
+                                    &plan.elided,
+                                )))
                 },
             )
         })
@@ -200,6 +205,7 @@ pub(in crate::x64) fn compile_with_features(
         defs,
         roots,
         pure_test,
+        narrow_byte,
         flags: None,
         spills: crate::spills::SpillState::new(if full {
             crate::spills::pred_totals(func, &order, &copied)
@@ -312,6 +318,7 @@ pub(super) struct Emit<'a> {
     defs: Vec<Option<Inst>>,
     roots: Vec<Option<location::Root>>,
     pure_test: Vec<bool>,
+    narrow_byte: Vec<bool>,
     flags: Option<(Value, Cond)>,
     spills: crate::spills::SpillState<Reg, Xmm>,
     next: Option<Block>,
