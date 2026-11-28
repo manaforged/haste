@@ -559,3 +559,46 @@ fn algebra_factors_select_over_shared_binary_op() {
         "Select(c, Fadd(acc, Fmul(x, a)), Fadd(acc, Fmul(x, b))) must factor to 1 Fadd + 1 Fmul + 1 Select"
     );
 }
+
+#[test]
+fn slp_gather_rejects_late_const_lane_after_plan_at() {
+    let mut sig = Signature::new(CallConv::Internal);
+    sig.params.push(AbiParam::new(Type::I64));
+    sig.params.push(AbiParam::new(Type::I64));
+    sig.params.push(AbiParam::new(Type::I64));
+    let mut func = build_fn(sig, |b, p| {
+        let lp = b.create_block();
+        let exit = b.create_block();
+        let i = b.append_block_param(lp, Type::I64);
+        let zero = b.ins().iconst(Type::I64, 0);
+        b.ins().jump(lp, &[zero]);
+
+        b.switch_to_block(lp);
+        let shift = b.ins().iconst(Type::I64, 4);
+        let off = b.ins().ishl(i, shift);
+        let src = b.ins().iadd(p[0], off);
+        let dst = b.ins().iadd(p[1], off);
+        let a0 = b.ins().load(Type::F64, src, 0);
+        let a1 = b.ins().load(Type::F64, src, 8);
+        let c0 = b.ins().iconst(Type::F64, 1.0_f64.to_bits() as i64);
+        let s0 = b.ins().fadd(a0, c0);
+        let t0 = b.ins().fmul(s0, a0);
+        let u0 = b.ins().fdiv(t0, s0);
+        b.ins().store(u0, dst, 0);
+        let c1 = b.ins().iconst(Type::F64, 2.0_f64.to_bits() as i64);
+        let s1 = b.ins().fadd(a1, c1);
+        let t1 = b.ins().fmul(s1, a1);
+        let u1 = b.ins().fdiv(t1, s1);
+        b.ins().store(u1, dst, 8);
+        let one = b.ins().iconst(Type::I64, 1);
+        let next = b.ins().iadd(i, one);
+        let keep = b.ins().icmp(IntCC::UnsignedLessThan, next, p[2]);
+        b.ins().brif(keep, lp, &[next], exit, &[]);
+
+        b.switch_to_block(exit);
+        b.ins().return_(&[]);
+    });
+    let target = full_x64();
+    let _ = crate::slp::run(&mut func);
+    verify::verify(&func, &target).expect("slp must not emit Gather use-before-def");
+}

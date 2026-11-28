@@ -92,6 +92,16 @@ impl<'a> Emitter<'a> for Emit<'a> {
         self.shrink.is_some()
     }
 
+    fn before_block_bind(&mut self, block: Block) -> Result<(), String> {
+        if let Some(&max_pad) = self.align_loops.get(block.index())
+            && max_pad > 0
+        {
+            self.asm.flags_overwritten();
+            self.asm.align(max_pad);
+        }
+        Ok(())
+    }
+
     fn on_block_bound(&mut self, block: Block) -> Result<(), String> {
         self.in_fast = self.shrink.as_ref().is_some_and(|s| s.fast[block.index()]);
         Ok(())
