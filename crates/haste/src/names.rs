@@ -246,13 +246,23 @@ impl PerNs {
     }
 
     /// Adds `binding` in `ns` unless a binding that shadows it is there; returns whether the scope changed.
-    pub fn insert(&mut self, ns: Ns, binding: Binding) -> bool {
+    pub fn insert(&mut self, ns: Ns, mut binding: Binding) -> bool {
         let slot = self.slot(ns);
         match slot {
-            Some(old) if old.def == binding.def && old.origin == binding.origin => false,
             Some(old) if old.origin == Origin::Glob && binding.origin != Origin::Glob => {
+                if old.def == binding.def && vis_rank(old.vis) > vis_rank(binding.vis) {
+                    binding.vis = old.vis;
+                }
                 *slot = Some(binding);
                 true
+            }
+            Some(old) if old.def == binding.def => {
+                if vis_rank(binding.vis) > vis_rank(old.vis) {
+                    old.vis = binding.vis;
+                    true
+                } else {
+                    false
+                }
             }
             Some(_) => false,
             None => {
@@ -260,6 +270,15 @@ impl PerNs {
                 true
             }
         }
+    }
+}
+
+fn vis_rank(vis: Vis) -> u8 {
+    match vis {
+        Vis::Private | Vis::SelfMod => 0,
+        Vis::Super => 1,
+        Vis::In(_) | Vis::Crate => 2,
+        Vis::Pub => 3,
     }
 }
 
