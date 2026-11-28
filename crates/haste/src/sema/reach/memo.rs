@@ -48,7 +48,9 @@ fn tc_bundle_path(key: u64) -> PathBuf {
 }
 
 fn enabled() -> bool {
-    crate::image::aot_cache::enabled() && !crate::env_flag("HASTE_NO_REACH_MEMO")
+    crate::profile() != Profile::Release
+        && crate::image::aot_cache::enabled()
+        && !crate::env_flag("HASTE_NO_REACH_MEMO")
 }
 
 fn debug_enabled() -> bool {
