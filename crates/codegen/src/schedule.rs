@@ -412,12 +412,7 @@ fn run_step(func: &mut Function, plan: &Plan, state: &mut PassState, pass: Pass)
     if !should_run(func, pass, plan.moves, state) {
         return Domain::NONE;
     }
-    let effort = if pass == Pass::Promote && plan.moves == promote::Moves::Guided {
-        Effort::Quick
-    } else {
-        plan.effort
-    };
-    let changed = run_pass(func, pass, plan.moves, effort, plan.target);
+    let changed = run_pass(func, pass, plan.moves, plan.effort, plan.target);
     state.after_pass(changed);
     changed
 }

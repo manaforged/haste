@@ -53,7 +53,7 @@ use toolchain::ToolchainAotLayer;
 use view::BundleView;
 
 const CACHE_MAGIC: [u8; 8] = *b"HSTAOT03";
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 const HEADER_LEN: usize = 112;
 const RECORD_LEN: usize = 24;
 const MAX_BUNDLES: usize = 16;

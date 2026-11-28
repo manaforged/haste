@@ -548,7 +548,8 @@ impl Batch {
         if !member_errors.is_empty() {
             return empty_batch(kind, cache, member_errors, reach_clock.elapsed());
         }
-        if kind == BatchKind::MainAot {
+        if kind == BatchKind::MainAot && crate::profile() != crate::outline::tree::Profile::Release
+        {
             cache.set_reach_memo_enabled(true);
         }
         if let Some(state) = check_state {
