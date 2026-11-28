@@ -592,6 +592,7 @@ fn aot_bundle_invalidates_when_non_inlined_callee_may_unwind_changes() {
         transitive_local: OnceLock::new(),
         view,
         decoded_codes: (0..codes_count).map(|_| OnceLock::new()).collect(),
+        tc: ToolchainAotLayer::empty(),
         compiled_inlined: Mutex::default(),
         hit_inlined: Mutex::default(),
         inl: InlCache::open(tmp.join("bundle.inl"), cfg),

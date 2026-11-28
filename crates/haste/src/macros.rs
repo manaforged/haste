@@ -32,6 +32,7 @@ pub struct Compilation {
     pub names: Names,
     expander: Option<Expander>,
     substrate: Option<std::sync::Arc<crate::substrate::Substrate>>,
+    substrate_slot: Option<crate::build::substrate::SubstrateSlot>,
     sysroot_heads: Option<std::sync::Arc<HashMap<u32, std::sync::Arc<crate::sema::impls::Index>>>>,
 }
 
@@ -62,6 +63,7 @@ impl Compilation {
             names,
             expander: None,
             substrate: None,
+            substrate_slot: None,
             sysroot_heads: None,
         }
     }
@@ -75,6 +77,10 @@ impl Compilation {
         {
             self.expander = None;
         }
+    }
+
+    pub(crate) fn take_substrate_slot(&mut self) -> Option<crate::build::substrate::SubstrateSlot> {
+        self.substrate_slot.take()
     }
 }
 
@@ -135,6 +141,11 @@ fn load_with_sysroot(
         }
     }
     let cache_deps = deps_miss && crate::substrate::deps_index::can_cache(&outline);
+    let local_member_deps = if !eager_all && scripts.is_empty() {
+        crate::substrate::local_index::member_local_deps(workspace, &outline)
+    } else {
+        vec![false; outline.crates.len()]
+    };
     let selected: Vec<bool> = (0..outline.crates.len())
         .map(|krate| {
             let sysroot = outline.is_sysroot(krate as u32);
@@ -146,10 +157,10 @@ fn load_with_sysroot(
                 (was_miss && sysroot)
                     || (cache_deps && pinned_dep)
                     || (!local_hit
-                        && workspace
-                            .graph
-                            .members
-                            .contains(&workspace.graph.units[outline.roots[krate].unit].package))
+                        && (local_member_deps[krate]
+                            || workspace.graph.members.contains(
+                                &workspace.graph.units[outline.roots[krate].unit].package,
+                            )))
             }
         })
         .collect();
@@ -172,21 +183,30 @@ fn load_with_sysroot(
         names,
         expander: None,
         substrate,
+        substrate_slot: None,
         sysroot_heads: sysroot_heads.take(),
     };
     for (krate, _) in selected.iter().enumerate().filter(|(_, on)| **on) {
         compilation.names.crates[krate].set_eager();
     }
     resolve(&mut compilation)?;
-    if let (Some(slot), Some(expander)) = (macro_slot, &compilation.expander) {
-        crate::with_host_target(|| {
-            crate::build::substrate::save_jit_substrate(
-                &compilation.outline,
-                expander.jit.store(),
-                expander.jit.image(),
-                slot,
-            )
-        });
+    match (macro_slot, &compilation.expander) {
+        (Some(slot), Some(expander)) => {
+            crate::with_host_target(|| {
+                crate::build::substrate::save_jit_substrate(
+                    &compilation.outline,
+                    expander.jit.store(),
+                    expander.jit.image(),
+                    slot,
+                )
+            });
+        }
+        (Some(slot), None)
+            if crate::compile_target().triple == haste_codegen::Target::host().triple =>
+        {
+            compilation.substrate_slot = Some(slot);
+        }
+        _ => {}
     }
     if let Some(key) = sys_key {
         if was_miss
