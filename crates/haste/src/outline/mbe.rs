@@ -48,7 +48,10 @@ fn accepts_opaque(want: Frag, held: Frag) -> bool {
 }
 
 fn opaque_literal(src: &Source, mut from: u32, mut to: u32) -> bool {
-    while to > from + 1 && src.kind(from) == TokenKind::OpenParen && src.pair(from) == to - 1 {
+    while to > from + 1
+        && matches!(src.kind(from), TokenKind::OpenParen)
+        && src.pair(from) == to - 1
+    {
         (from, to) = (from + 1, to - 1);
     }
     fragment::extent(src, Frag::Literal, from, to) == Some(to)
@@ -224,20 +227,8 @@ impl Writer<'_> {
         for piece in pieces {
             match piece {
                 Piece::Token(token) => {
-                    let home = match self.def.kind(*token) {
-                        TokenKind::Ident | TokenKind::RawIdent => {
-                            Some(self.home.unwrap_or_else(|| Mark::Scope {
-                                id: self.scope,
-                                parent: self.def.scope(*token).0,
-                            }))
-                        }
-                        TokenKind::Literal { .. } => Some(Mark::Scope {
-                            id: self.scope,
-                            parent: self.def.scope(*token).0,
-                        }),
-                        _ => None,
-                    };
-                    self.out.copy_marked(self.def, *token, home);
+                    self.out
+                        .copy_def_token(self.def, *token, self.home, self.scope);
                 }
                 Piece::Group(open, inner) => {
                     self.out.copy(self.def, *open);
@@ -262,8 +253,8 @@ impl Writer<'_> {
     fn outer_attrs(&mut self, mut from: u32, to: u32) -> u32 {
         let start = from;
         while from + 1 < to
-            && self.input.kind(from) == TokenKind::Pound
-            && self.input.kind(from + 1) == TokenKind::OpenBracket
+            && matches!(self.input.kind(from), TokenKind::Pound)
+            && matches!(self.input.kind(from + 1), TokenKind::OpenBracket)
         {
             from = self.input.pair(from + 1) + 1;
         }
@@ -449,7 +440,9 @@ pub fn select_arm(src: &Source, open: u32, env: &super::tree::Env) -> Result<Opt
     let mut at = open + 1;
     while at < close {
         let arrow = skip_until(src, (at, close), |at| {
-            src.kind(at) == TokenKind::Eq && src.kind(at + 1) == TokenKind::Gt && src.joint(at)
+            matches!(src.kind(at), TokenKind::Eq)
+                && matches!(src.kind(at + 1), TokenKind::Gt)
+                && src.joint(at)
         });
         if arrow >= close {
             bail!(
@@ -468,7 +461,9 @@ pub fn select_arm(src: &Source, open: u32, env: &super::tree::Env) -> Result<Opt
         } else {
             Arm {
                 from: body,
-                to: skip_until(src, (body, close), |at| src.kind(at) == TokenKind::Comma),
+                to: skip_until(src, (body, close), |at| {
+                    matches!(src.kind(at), TokenKind::Comma)
+                }),
                 braced: false,
             }
         };

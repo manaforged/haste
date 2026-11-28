@@ -151,7 +151,7 @@ impl Cursor<'_> {
     fn value_ahead(&self) -> bool {
         !self.done()
             && self.expr_start()
-            && !(self.kind() == TokenKind::OpenBrace && self.no_struct)
+            && !(matches!(self.kind(), TokenKind::OpenBrace) && self.no_struct)
     }
 
     pub(super) fn break_expr(&mut self) -> Result<ExprId> {

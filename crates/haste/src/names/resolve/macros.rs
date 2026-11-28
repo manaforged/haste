@@ -118,7 +118,7 @@ pub fn macro_at(
         paths,
         &Path {
             segments: &segments,
-            absolute: src.kind(start) == TokenKind::Colon,
+            absolute: matches!(src.kind(start), TokenKind::Colon),
             dollar,
         },
         at,

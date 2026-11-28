@@ -394,8 +394,9 @@ impl Cursor<'_> {
 
     fn block_kind_ahead(&self) -> bool {
         let next = self.at + 1;
-        self.kind_at(next) == TokenKind::OpenBrace
-            || (self.word_at(next) == "move" && self.kind_at(next + 1) == TokenKind::OpenBrace)
+        matches!(self.kind_at(next), TokenKind::OpenBrace)
+            || (self.word_at(next) == "move"
+                && matches!(self.kind_at(next + 1), TokenKind::OpenBrace))
     }
 
     fn kinded_block(&mut self) -> Result<ExprId> {
@@ -425,7 +426,7 @@ impl Cursor<'_> {
             }
             return Ok(self.push_expr(start, Expr::Macro { path, open }));
         }
-        if self.kind() == TokenKind::OpenBrace && !self.no_struct {
+        if matches!(self.kind(), TokenKind::OpenBrace) && !self.no_struct {
             return self.struct_expr(start, path);
         }
         Ok(self.push_expr(start, Expr::Path(path)))

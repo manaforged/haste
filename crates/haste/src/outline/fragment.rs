@@ -96,16 +96,16 @@ fn single_eq(src: &Source, at: u32) -> bool {
     let glued_before =
         at > 0 && src.joint(at - 1) && is_punct(src.kind(at - 1)) && !opens(src.kind(at - 1));
     let glued_after = src.joint(at) && matches!(src.kind(at + 1), TokenKind::Eq | TokenKind::Gt);
-    src.kind(at) == TokenKind::Eq && !glued_before && !glued_after
+    matches!(src.kind(at), TokenKind::Eq) && !glued_before && !glued_after
 }
 
 fn ty_stops(src: &Source, at: u32, first: bool) -> bool {
     let kind = src.kind(at);
     let word = if is_name(kind) { src.text(at) } else { "" };
-    let block = kind == TokenKind::OpenBrace
-        || (!first && kind == TokenKind::OpenBracket && ends_type(src, at));
+    let block = matches!(kind, TokenKind::OpenBrace)
+        || (!first && matches!(kind, TokenKind::OpenBracket) && ends_type(src, at));
     single_eq(src, at)
-        || kind == TokenKind::Or
+        || matches!(kind, TokenKind::Or)
         || single_colon(src, at)
         || matches!(word, "as" | "where")
         || block
@@ -114,7 +114,7 @@ fn ty_stops(src: &Source, at: u32, first: bool) -> bool {
 fn pat_stops(src: &Source, at: u32, param: bool) -> bool {
     let kind = src.kind(at);
     let word = if is_name(kind) { src.text(at) } else { "" };
-    single_eq(src, at) || (param && kind == TokenKind::Or) || matches!(word, "if" | "in")
+    single_eq(src, at) || (param && matches!(kind, TokenKind::Or)) || matches!(word, "if" | "in")
 }
 
 fn stops(src: &Source, at: u32, stop: Stop, first: bool) -> bool {
@@ -143,9 +143,9 @@ fn ends_type(src: &Source, at: u32) -> bool {
 }
 
 fn single_colon(src: &Source, at: u32) -> bool {
-    let before = at > 0 && src.kind(at - 1) == TokenKind::Colon && src.joint(at - 1);
-    let after = src.kind(at + 1) == TokenKind::Colon && src.joint(at);
-    src.kind(at) == TokenKind::Colon && !before && !after
+    let before = at > 0 && matches!(src.kind(at - 1), TokenKind::Colon) && src.joint(at - 1);
+    let after = matches!(src.kind(at + 1), TokenKind::Colon) && src.joint(at);
+    matches!(src.kind(at), TokenKind::Colon) && !before && !after
 }
 
 fn angle(src: &Source, at: u32, angles: u32) -> Option<u32> {
@@ -193,7 +193,7 @@ const PREFIX_WORDS: [&str; 20] = [
 ];
 
 fn closure_params(src: &Source, at: u32, end: u32) -> u32 {
-    if src.kind(at + 1) == TokenKind::Or && src.joint(at) {
+    if matches!(src.kind(at + 1), TokenKind::Or) && src.joint(at) {
         return at + 2;
     }
     let mut next = at + 1;
@@ -226,10 +226,10 @@ fn is_open_at(src: &Source, at: u32) -> bool {
 
 fn turbofish(src: &Source, at: u32, end: u32) -> Option<u32> {
     let after_path = at >= 2
-        && src.kind(at - 1) == TokenKind::Colon
-        && src.kind(at - 2) == TokenKind::Colon
+        && matches!(src.kind(at - 1), TokenKind::Colon)
+        && matches!(src.kind(at - 2), TokenKind::Colon)
         && src.joint(at - 2);
-    if src.kind(at) != TokenKind::Lt || !after_path {
+    if !matches!(src.kind(at), TokenKind::Lt) || !after_path {
         return None;
     }
     let (mut next, mut angles) = (at, 0_u32);
@@ -279,7 +279,7 @@ fn vis(src: &Source, at: u32) -> u32 {
         return at;
     }
     match src.text(at) {
-        "pub" if src.kind(at + 1) == TokenKind::OpenParen => src.pair(at + 1) + 1,
+        "pub" if matches!(src.kind(at + 1), TokenKind::OpenParen) => src.pair(at + 1) + 1,
         "pub" | "crate" => at + 1,
         _ => at,
     }
@@ -288,8 +288,8 @@ fn vis(src: &Source, at: u32) -> u32 {
 fn path(src: &Source, mut at: u32, end: u32) -> u32 {
     while at < end
         && (is_name(src.kind(at))
-            || src.kind(at) == TokenKind::Colon
-            || src.kind(at) == TokenKind::Dollar)
+            || matches!(src.kind(at), TokenKind::Colon)
+            || matches!(src.kind(at), TokenKind::Dollar))
     {
         at += 1;
     }
@@ -312,7 +312,7 @@ fn short(src: &Source, frag: Frag, at: u32) -> Option<u32> {
         Frag::Ident => (is_name(kind) && src.text(at) != "_").then_some(at + 1),
         Frag::Lifetime => matches!(kind, TokenKind::Lifetime { .. }).then_some(at + 1),
         Frag::Literal => literal(src, at),
-        Frag::Block => (kind == TokenKind::OpenBrace).then(|| src.pair(at) + 1),
+        Frag::Block => (matches!(kind, TokenKind::OpenBrace)).then(|| src.pair(at) + 1),
         _ => Some(vis(src, at)),
     }
 }

@@ -18,7 +18,8 @@ pub fn split_commas(src: &Source, from: u32, to: u32) -> Vec<(u32, u32)> {
             }
             TokenKind::Lt if angles > 0 || at == start || turbofish(src, at) => angles += 1,
             TokenKind::Gt
-                if angles > 0 && !(src.kind(at - 1) == TokenKind::Minus && src.joint(at - 1)) =>
+                if angles > 0
+                    && !(matches!(src.kind(at - 1), TokenKind::Minus) && src.joint(at - 1)) =>
             {
                 angles -= 1
             }
@@ -163,7 +164,10 @@ fn attr_is_named(src: &Source, from: u32, wanted: &str) -> bool {
         end += 1;
     }
     let mut at = from;
-    if end - at >= 2 && src.kind(at) == TokenKind::Colon && src.kind(at + 1) == TokenKind::Colon {
+    if end - at >= 2
+        && matches!(src.kind(at), TokenKind::Colon)
+        && src.kind(at + 1) == TokenKind::Colon
+    {
         at += 2;
     }
     match end - at {
@@ -190,7 +194,7 @@ pub fn repr_words(src: &Source, attrs: &[Attr], env: &Env) -> Vec<u32> {
                 words.extend(repr_words(src, inner, env))
             }
             &Attr::Other(at)
-                if src.text(at) == "repr" && src.kind(at + 1) == TokenKind::OpenParen =>
+                if src.text(at) == "repr" && matches!(src.kind(at + 1), TokenKind::OpenParen) =>
             {
                 words.extend(
                     split_commas(src, at + 2, src.pair(at + 1))
@@ -206,8 +210,8 @@ pub fn repr_words(src: &Source, attrs: &[Attr], env: &Env) -> Vec<u32> {
 
 fn turbofish(src: &Source, at: u32) -> bool {
     at >= 2
-        && src.kind(at - 1) == TokenKind::Colon
-        && src.kind(at - 2) == TokenKind::Colon
+        && matches!(src.kind(at - 1), TokenKind::Colon)
+        && matches!(src.kind(at - 2), TokenKind::Colon)
         && src.joint(at - 2)
 }
 
@@ -275,7 +279,10 @@ pub fn is_derive_at(src: &Source, from: u32, to: u32) -> bool {
         return false;
     }
     let mut at = from;
-    if end - at >= 2 && src.kind(at) == TokenKind::Colon && src.kind(at + 1) == TokenKind::Colon {
+    if end - at >= 2
+        && matches!(src.kind(at), TokenKind::Colon)
+        && src.kind(at + 1) == TokenKind::Colon
+    {
         at += 2;
     }
     match end - at {
@@ -310,7 +317,7 @@ pub fn content(src: &Source, from: u32, to: u32) -> Result<Attr> {
         ("cfg_attr", TokenKind::OpenParen) => cfg_attr(src, after)?,
         ("path", TokenKind::Eq) if after + 1 < to => Attr::Path(unquote(src.text(after + 1))),
         ("macro_export", next) => Attr::MacroExport(
-            next == TokenKind::OpenParen
+            matches!(next, TokenKind::OpenParen)
                 && joined(src, after + 1, src.pair(after)).contains("local_inner_macros"),
         ),
         _ => FLAGS
@@ -323,8 +330,8 @@ pub fn content(src: &Source, from: u32, to: u32) -> Result<Attr> {
 /// Reads the attributes starting at `at`, outer (`#[..]`) or inner (`#![..]`), and returns the token after them.
 pub fn attrs(src: &Source, mut at: u32, inner: bool, into: &mut Vec<Attr>) -> Result<u32> {
     loop {
-        let bang = src.kind(at + 1) == TokenKind::Bang;
-        if src.kind(at) != TokenKind::Pound || bang != inner {
+        let bang = matches!(src.kind(at + 1), TokenKind::Bang);
+        if !matches!(src.kind(at), TokenKind::Pound) || bang != inner {
             return Ok(at);
         }
         let open = at + 1 + u32::from(bang);

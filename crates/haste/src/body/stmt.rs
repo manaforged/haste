@@ -214,7 +214,7 @@ impl Cursor<'_> {
         }
         is_name(self.kind_at(at))
             && self.punct_at(at + 1, "!")
-            && self.kind_at(at + 2) == TokenKind::OpenBrace
+            && matches!(self.kind_at(at + 2), TokenKind::OpenBrace)
     }
 
     fn item_ahead(&self) -> bool {

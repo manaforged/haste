@@ -72,7 +72,7 @@ impl Outline {
         let mut scan = IncludeScan::new(self, krate as usize);
         let outside_include = (0..old.source.tokens.len() as u32).any(|at| {
             !skipped[at as usize]
-                && old.source.kind(at) == TokenKind::Ident
+                && matches!(old.source.kind(at), TokenKind::Ident)
                 && matches!(
                     old.source.text(at),
                     "include" | "include_str" | "include_bytes"
@@ -199,7 +199,10 @@ impl<'a> IncludeScan<'a> {
         if src.text(from) == "(" && src.pair(from) == to - 1 {
             return self.resolve_path(src, (from + 1, to - 1), depth + 1);
         }
-        if to < from + 3 || src.kind(from + 1) != TokenKind::Bang || src.pair(from + 2) != to - 1 {
+        if to < from + 3
+            || !matches!(src.kind(from + 1), TokenKind::Bang)
+            || src.pair(from + 2) != to - 1
+        {
             return None;
         }
         let name = crate::names::plain(src.text(from));
@@ -228,7 +231,9 @@ impl<'a> IncludeScan<'a> {
         }
         let mut out = Vec::new();
         for open in 2..src.tokens.len() as u32 {
-            if src.kind(open - 1) != TokenKind::Bang || !super::source::opens(src.kind(open)) {
+            if !matches!(src.kind(open - 1), TokenKind::Bang)
+                || !super::source::opens(src.kind(open))
+            {
                 continue;
             }
             if skipped.is_some_and(|mask| mask[(open - 2) as usize]) {

@@ -136,13 +136,13 @@ fn is_compile_error(
         return matches!(src.text(item.start), "core" | "std");
     }
     if name_tok == item.start + 5
-        && src.kind(item.start) == TokenKind::Colon
+        && matches!(src.kind(item.start), TokenKind::Colon)
         && src.kind(item.start + 1) == TokenKind::Colon
     {
         return matches!(src.text(item.start + 2), "core" | "std");
     }
     if name_tok == item.start + 4
-        && src.kind(item.start) == TokenKind::Dollar
+        && matches!(src.kind(item.start), TokenKind::Dollar)
         && let Some(target) = src.dollar(item.start)
     {
         let target = target as usize;
@@ -268,7 +268,14 @@ impl Loader<'_> {
             let unmarked_only = matches!(file.source.origins, Origins::Copied(_));
             self.check_file_2024(file, unmarked_only);
         }
-        for (at, item) in file.items.items.iter().enumerate() {
+        let (start_idx, owner_end) = match owner {
+            Some(p) => (p as usize + 1, file.items.items[p as usize].end),
+            None => (0, u32::MAX),
+        };
+        for (at, item) in file.items.items.iter().enumerate().skip(start_idx) {
+            if item.start >= owner_end {
+                break;
+            }
             if item.parent != owner || !self.out.env.enabled(&item.attrs) {
                 continue;
             }
@@ -338,15 +345,15 @@ impl Loader<'_> {
                     self.collect_attr_sites(file, module, at, inner);
                 }
                 &Attr::Other(first) => {
-                    let absolute = src.kind(first) == TokenKind::Colon
-                        && src.kind(first + 1) == TokenKind::Colon
-                        && src.kind(first + 2) == TokenKind::Ident;
+                    let absolute = matches!(src.kind(first), TokenKind::Colon)
+                        && matches!(src.kind(first + 1), TokenKind::Colon)
+                        && matches!(src.kind(first + 2), TokenKind::Ident);
                     if !absolute && inert(src.text(first)) {
                         continue;
                     }
                     let mut last = if absolute { first + 2 } else { first };
-                    while src.kind(last + 1) == TokenKind::Colon
-                        && src.kind(last + 2) == TokenKind::Colon
+                    while matches!(src.kind(last + 1), TokenKind::Colon)
+                        && matches!(src.kind(last + 2), TokenKind::Colon)
                         && src.kind(last + 3) == TokenKind::Ident
                     {
                         last += 3;

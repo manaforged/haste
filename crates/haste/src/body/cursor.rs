@@ -77,22 +77,26 @@ impl<'a> Cursor<'a> {
         self.at >= self.end
     }
 
+    #[inline]
     pub fn word_at(&self, at: u32) -> &'a str {
-        if is_name(self.kind_at(at)) {
-            self.src.text(at)
+        if at < self.end {
+            self.src.word_text(at)
         } else {
             ""
         }
     }
 
+    #[inline]
     pub fn word(&self) -> &'a str {
         self.word_at(self.at)
     }
 
+    #[inline]
     pub fn is_word(&self, word: &str) -> bool {
-        self.kind() == TokenKind::Ident && self.src.text(self.at) == word
+        self.at < self.end && self.src.is_ident_word(self.at, word)
     }
 
+    #[inline]
     pub fn eat_word(&mut self, word: &str) -> bool {
         let found = self.is_word(word);
         self.at += u32::from(found);
@@ -221,16 +225,18 @@ impl<'a> Cursor<'a> {
         mut item: impl FnMut(&mut Self) -> Result<Option<u32>>,
     ) -> Result<List> {
         let ids = self.inside(open, |cursor| {
-            let mut ids = Vec::new();
+            let mut ids = SmallIds::new();
             while !cursor.done() {
-                ids.extend(item(cursor)?);
+                if let Some(id) = item(cursor)? {
+                    ids.push(id);
+                }
                 if !cursor.eat(",") {
                     break;
                 }
             }
             Ok(ids)
         })?;
-        Ok(self.list(&ids))
+        Ok(self.list(ids.as_slice()))
     }
 
     pub fn push_expr(&mut self, start: u32, expr: super::Expr) -> ExprId {
@@ -337,57 +343,93 @@ impl<'a> Cursor<'a> {
     }
 }
 
-const PUNCT: [(u8, TokenKind); 21] = [
-    (b';', TokenKind::Semi),
-    (b',', TokenKind::Comma),
-    (b'.', TokenKind::Dot),
-    (b'@', TokenKind::At),
-    (b'#', TokenKind::Pound),
-    (b'~', TokenKind::Tilde),
-    (b'?', TokenKind::Question),
-    (b':', TokenKind::Colon),
-    (b'$', TokenKind::Dollar),
-    (b'=', TokenKind::Eq),
-    (b'!', TokenKind::Bang),
-    (b'<', TokenKind::Lt),
-    (b'>', TokenKind::Gt),
-    (b'-', TokenKind::Minus),
-    (b'&', TokenKind::And),
-    (b'|', TokenKind::Or),
-    (b'+', TokenKind::Plus),
-    (b'*', TokenKind::Star),
-    (b'/', TokenKind::Slash),
-    (b'^', TokenKind::Caret),
-    (b'%', TokenKind::Percent),
-];
+pub(super) struct SmallIds {
+    inline: [u32; 8],
+    len: usize,
+    spill: Vec<u32>,
+}
 
-const PUNCT_KINDS: [Option<TokenKind>; 128] = {
-    let mut table = [None; 128];
-    let mut at = 0;
-    while at < PUNCT.len() {
-        table[PUNCT[at].0 as usize] = Some(PUNCT[at].1);
-        at += 1;
+impl SmallIds {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            spill: Vec::new(),
+        }
     }
-    table
-};
+
+    #[inline]
+    pub(super) fn push(&mut self, id: u32) {
+        if self.spill.is_empty() && self.len < 8 {
+            self.inline[self.len] = id;
+            self.len += 1;
+            return;
+        }
+        self.push_spill(id);
+    }
+
+    #[cold]
+    fn push_spill(&mut self, id: u32) {
+        if self.spill.is_empty() {
+            self.spill.reserve(16);
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+        }
+        self.spill.push(id);
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u32] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
+
+#[inline(always)]
+fn token_punct_byte(kind: TokenKind) -> u8 {
+    match kind {
+        TokenKind::Semi => b';',
+        TokenKind::Comma => b',',
+        TokenKind::Dot => b'.',
+        TokenKind::At => b'@',
+        TokenKind::Pound => b'#',
+        TokenKind::Tilde => b'~',
+        TokenKind::Question => b'?',
+        TokenKind::Colon => b':',
+        TokenKind::Dollar => b'$',
+        TokenKind::Eq => b'=',
+        TokenKind::Bang => b'!',
+        TokenKind::Lt => b'<',
+        TokenKind::Gt => b'>',
+        TokenKind::Minus => b'-',
+        TokenKind::And => b'&',
+        TokenKind::Or => b'|',
+        TokenKind::Plus => b'+',
+        TokenKind::Star => b'*',
+        TokenKind::Slash => b'/',
+        TokenKind::Caret => b'^',
+        TokenKind::Percent => b'%',
+        _ => 0,
+    }
+}
 
 /// Whether the joined punctuation tokens of `src` from `at` spell `text` and end before `end`.
 #[inline]
 pub(crate) fn punct_in(src: &Source, (at, end): (u32, u32), text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() == 1 {
-        return at < end && Some(src.kind(at)) == punct_kind(bytes[0]);
+        let target = bytes[0];
+        return at < end && target != 0 && token_punct_byte(src.kind(at)) == target;
     }
     let last = at + bytes.len() as u32 - 1;
     last < end
         && bytes.iter().zip(at..).all(|(&byte, here)| {
-            src.token_at(here).is_some_and(|tok| {
-                Some(tok.kind) == punct_kind(byte) && (here == last || tok.joint())
-            })
+            byte != 0
+                && src.token_at(here).is_some_and(|tok| {
+                    token_punct_byte(tok.kind) == byte && (here == last || tok.joint())
+                })
         })
-}
-
-#[inline]
-fn punct_kind(byte: u8) -> Option<TokenKind> {
-    PUNCT_KINDS.get(byte as usize).copied().flatten()
 }
