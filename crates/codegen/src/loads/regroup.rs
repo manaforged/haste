@@ -108,11 +108,19 @@ fn loaded_store(
     Some((dst, off, src, src_off, func.ty(value).bytes(), load))
 }
 
+fn in_chain(func: &Function, chain: &[Block], load: Inst) -> bool {
+    chain
+        .iter()
+        .any(|block| func.blocks[block.index()].insts.contains(&load))
+}
+
 fn find(func: &Function, prov: &Provenance, chain: &[Block], defs: &[Option<Inst>]) -> Option<Run> {
     let block = *chain.last()?;
     let mut run: Option<Run> = None;
     for (at, inst) in func.blocks[block.index()].insts.iter().enumerate() {
-        if let Some((dst, off, src, src_off, bytes, load)) = loaded_store(func, defs, *inst) {
+        if let Some((dst, off, src, src_off, bytes, load)) =
+            loaded_store(func, defs, *inst).filter(|&(.., load)| in_chain(func, chain, load))
+        {
             let piece = Piece {
                 at,
                 off,
@@ -299,5 +307,52 @@ fn offset(func: &mut Function, added: &mut Vec<Inst>, base: Base, off: i64) -> V
             added.push(func.add(Op::StackAddr(slot, off as i32), Some(addr)));
             addr
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, CallConv, Op, Signature, Type};
+    use crate::{Target, verify};
+
+    #[test]
+    fn regroup_ignores_out_of_chain_load_and_regroups_in_block_tail() {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I8));
+        let mut func = crate::ir::Function::new(sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        let left = b.create_block();
+        let right = b.create_block();
+        let join = b.create_block();
+        let dst = b.append_block_param(entry, Type::I64);
+        let cond = b.append_block_param(entry, Type::I8);
+        b.switch_to_block(entry);
+        let src = b.create_stack_slot(32, 8);
+        let tag = b.ins().stack_load(Type::I8, src, 0);
+        b.ins().brif(cond, left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.ins().jump(join, &[]);
+        b.switch_to_block(right);
+        b.ins().jump(join, &[]);
+        b.switch_to_block(join);
+        b.ins().store(tag, dst, 0);
+        for off in [8_i32, 16, 24] {
+            let v = b.ins().stack_load(Type::I64, src, off);
+            b.ins().store(v, dst, off);
+        }
+        b.ins().return_(&[]);
+        func.entry = Some(entry);
+
+        assert!(crate::loads::run_regroup(&mut func));
+        assert!(
+            func.blocks[join.index()]
+                .insts
+                .iter()
+                .any(|&i| matches!(func.insts[i.index()].op, Op::Move(_, _, 24)))
+        );
+        verify::verify(&func, &Target::host()).unwrap();
     }
 }
