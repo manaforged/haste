@@ -78,6 +78,8 @@ fn cold_review_soundness_fixes() {
         "fn ok_two_lt<'a>(x: &'a u32) -> TwoLt<'a, 'static> {\n",
         "    make_two_lt(x)\n",
         "}\n",
+        "const fn repeat_len() -> usize { 4 }\n",
+        "fn ok_repeat_const_call() -> [u8; repeat_len()] { [0u8; repeat_len()] }\n",
         "fn bad_two_lt<'a, 'b>(x: &'a u32, y: &'b u32) -> TwoLt<'a, 'b> {\n",
         "    make_two_lt_both(x, y)\n",
         "}\n",
@@ -151,5 +153,11 @@ fn cold_review_soundness_fixes() {
     )
     .expect_err("TwoLt<'a, 'b: 'static> must demand y: 'static");
     assert!(e5.to_string().contains("error[borrow]"), "got: {e5}");
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_repeat_const_call"),
+        Substs::EMPTY,
+    )
+    .expect("const call in array repeat count must not panic on Ty::NONE");
     let _ = std::fs::remove_dir_all(&dir);
 }
