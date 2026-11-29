@@ -498,6 +498,12 @@ fn emit_dual_move_branch<'a, R: Copy + PartialEq, L: Copy, E: Backend<'a, R, L>>
     then: (Block, &'a [Value]),
     otherwise: (Block, &'a [Value]),
 ) -> Result<(), String> {
+    if !emit.in_fast() && falls(emit, then.0) && !falls(emit, otherwise.0) {
+        return emit_plain_stub_branch(emit, condition, true, otherwise, then);
+    }
+    if !emit.in_fast() && falls(emit, otherwise.0) && !falls(emit, then.0) {
+        return emit_plain_stub_branch(emit, condition, false, then, otherwise);
+    }
     let other = emit.new_label();
     emit.branch_cond(condition, true, other);
     let pre = emit.spill_cache();

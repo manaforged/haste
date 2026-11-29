@@ -1,5 +1,5 @@
 use crate::cfg::{Cfg, Loops};
-use crate::ir::{Block, Function, Op};
+use crate::ir::{Block, Function, IntCC, Op};
 
 pub(crate) fn cold(func: &Function) -> Vec<bool> {
     let cfg = func.cfg();
@@ -272,6 +272,120 @@ pub(crate) fn quick_order(func: &Function) -> Vec<Block> {
     post
 }
 
+fn loop_side_arms(
+    func: &Function,
+    cfg: &Cfg,
+    loops: &Loops,
+    cold: &[bool],
+    deferred: &[bool],
+) -> Vec<Option<usize>> {
+    let n = func.blocks.len();
+    let mut owner: Vec<Option<usize>> = vec![None; n];
+    let mut is_head = vec![false; n];
+    for (li, lp) in loops.list.iter().enumerate() {
+        is_head[lp.head.index()] = true;
+        for b in 0..n {
+            if lp.body[b] && owner[b].is_none_or(|prev| lp.depth > loops.list[prev].depth) {
+                owner[b] = Some(li);
+            }
+        }
+    }
+    let mut defs = vec![None; func.types.len()];
+    for inst in 0..func.insts.len() {
+        if let Some(res) = func.insts[inst].result {
+            defs[res.index()] = Some(inst);
+        }
+    }
+    let is_nonzero_const = |v: crate::ir::Value| -> bool {
+        defs[v.index()].is_some_and(|i| matches!(func.insts[i].op, Op::Const(c) if c != 0))
+    };
+    let mut side = vec![None; n];
+    for b in 0..n {
+        let Some(li) = owner[b] else { continue };
+        let blk = Block(b as u32);
+        let Some(&Op::Brif(cond, t, _, e, _)) = func.last(blk) else {
+            continue;
+        };
+        if t == e {
+            continue;
+        }
+        let Some(ci) = defs[cond.index()] else {
+            continue;
+        };
+        let (u, l) = match func.insts[ci].op {
+            Op::Icmp(IntCC::Equal, a, rhs) if is_nonzero_const(a) || is_nonzero_const(rhs) => {
+                (t, e)
+            }
+            Op::Icmp(IntCC::NotEqual, a, rhs) if is_nonzero_const(a) || is_nonzero_const(rhs) => {
+                (e, t)
+            }
+            _ => continue,
+        };
+        if cold[u.index()]
+            || deferred[u.index()]
+            || is_head[u.index()]
+            || owner[u.index()] != Some(li)
+        {
+            continue;
+        }
+        if cfg.preds_of(u).len() != 1 || owner[l.index()] != Some(li) {
+            continue;
+        }
+        let shares_loop_succ = func.successors(u).any(|su| {
+            su != u
+                && su != l
+                && loops.list[li].body[su.index()]
+                && func.successors(l).any(|sl| sl == su)
+        });
+        if shares_loop_succ {
+            side[u.index()] = Some(li);
+        }
+    }
+    side
+}
+
+fn sink_loop_side_arms(hot: Vec<Block>, loops: &Loops, side: &[Option<usize>]) -> Vec<Block> {
+    if side.iter().all(Option::is_none) {
+        return hot;
+    }
+    let mut deferred_per_loop: Vec<Vec<Block>> = vec![Vec::new(); loops.list.len()];
+    let mut main = Vec::with_capacity(hot.len());
+    for blk in hot {
+        if let Some(li) = side[blk.index()] {
+            deferred_per_loop[li].push(blk);
+        } else {
+            main.push(blk);
+        }
+    }
+    let mut last_pos: Vec<Option<usize>> = vec![None; loops.list.len()];
+    for (pos, &blk) in main.iter().enumerate() {
+        for (li, lp) in loops.list.iter().enumerate() {
+            if !deferred_per_loop[li].is_empty() && lp.body[blk.index()] {
+                last_pos[li] = Some(pos);
+            }
+        }
+    }
+    let mut after: Vec<Vec<Block>> = vec![Vec::new(); main.len()];
+    let mut trailing = Vec::new();
+    for (li, blks) in deferred_per_loop.into_iter().enumerate() {
+        if blks.is_empty() {
+            continue;
+        }
+        if let Some(pos) = last_pos[li] {
+            after[pos].extend(blks);
+        } else {
+            trailing.extend(blks);
+        }
+    }
+    let mut out = Vec::with_capacity(main.len() + trailing.len());
+    for (pos, blk) in main.into_iter().enumerate() {
+        out.push(blk);
+        out.extend(after[pos].iter().copied());
+    }
+    out.extend(trailing);
+    out
+}
+
 pub(crate) fn order(func: &Function) -> Vec<Block> {
     let Some(entry) = func.entry else {
         return Vec::new();
@@ -320,6 +434,7 @@ pub(crate) fn order(func: &Function) -> Vec<Block> {
             .map(Block)
             .filter(|block| !placed[block.index()] && !func.blocks[block.index()].insts.is_empty()),
     );
+    let side = loop_side_arms(func, &cfg, loops, &cold, &deferred);
     let mut hot = Vec::with_capacity(order.len());
     let mut cold = Vec::new();
     for block in order {
@@ -329,6 +444,7 @@ pub(crate) fn order(func: &Function) -> Vec<Block> {
             hot.push(block);
         }
     }
+    let mut hot = sink_loop_side_arms(hot, loops, &side);
     hot.extend(cold);
     hot
 }
@@ -355,4 +471,88 @@ pub(crate) fn copied_tests(func: &Function, order: &[Block]) -> Vec<bool> {
             && matches!(func.last(head), Some(Op::Brif(..)));
     }
     copied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order;
+    use crate::ir::{IntCC, Type};
+    use crate::{AbiParam, CallConv, Function, FunctionBuilder, Signature};
+
+    fn build_loop_diamond(match_const: i64) -> (Function, Vec<crate::ir::Block>) {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = Function::new(sig);
+        let blks = {
+            let mut b = FunctionBuilder::new(&mut func);
+            let entry = b.create_block();
+            let head0 = b.create_block();
+            let rare0 = b.create_block();
+            let common0 = b.create_block();
+            let head1 = b.create_block();
+            let exit = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            let params = b.block_params(entry).to_vec();
+            let (ptr, len) = (params[0], params[1]);
+            let i0 = b.append_block_param(head0, Type::I64);
+            let i1 = b.append_block_param(head1, Type::I64);
+            let out = b.append_block_param(exit, Type::I64);
+
+            b.switch_to_block(entry);
+            let zero = b.ins().iconst(Type::I64, 0);
+            b.ins().jump(head0, &[zero]);
+
+            b.switch_to_block(head0);
+            let addr = b.ins().iadd(ptr, i0);
+            let byte = b.ins().load(Type::I8, addr, 0);
+            let needle = b.ins().iconst(Type::I8, match_const);
+            let is_rare = b.ins().icmp(IntCC::Equal, byte, needle);
+            b.ins().brif(is_rare, rare0, &[], common0, &[]);
+
+            b.switch_to_block(rare0);
+            let two = b.ins().iconst(Type::I64, 2);
+            let n2 = b.ins().iadd(i0, two);
+            let c2 = b.ins().icmp(IntCC::UnsignedLessThan, n2, len);
+            b.ins().brif(c2, head1, &[n2], exit, &[n2]);
+
+            b.switch_to_block(common0);
+            let one = b.ins().iconst(Type::I64, 1);
+            let n1 = b.ins().iadd(i0, one);
+            let c1 = b.ins().icmp(IntCC::UnsignedLessThan, n1, len);
+            b.ins().brif(c1, head1, &[n1], exit, &[n1]);
+
+            b.switch_to_block(head1);
+            let one2 = b.ins().iconst(Type::I64, 1);
+            let n3 = b.ins().iadd(i1, one2);
+            let c3 = b.ins().icmp(IntCC::UnsignedLessThan, n3, len);
+            b.ins().brif(c3, head0, &[n3], exit, &[n3]);
+
+            b.switch_to_block(exit);
+            b.ins().return_(&[out]);
+            vec![entry, head0, rare0, common0, head1, exit]
+        };
+        (func, blks)
+    }
+
+    #[test]
+    fn order_sinks_nonzero_const_equality_side_arm_after_loop() {
+        let (func, blks) = build_loop_diamond(92);
+        let ord = order(&func);
+        let pos = |b| ord.iter().position(|&x| x == b).unwrap();
+        let (head0, rare0, common0, head1) = (blks[1], blks[2], blks[3], blks[4]);
+        assert!(pos(head0) < pos(common0));
+        assert_eq!(pos(common0) + 1, pos(head1));
+        assert!(pos(head1) < pos(rare0));
+    }
+
+    #[test]
+    fn order_keeps_zero_const_equality_arm_in_place() {
+        let (func, blks) = build_loop_diamond(0);
+        let ord = order(&func);
+        let pos = |b| ord.iter().position(|&x| x == b).unwrap();
+        let (rare0, head1) = (blks[2], blks[4]);
+        assert!(pos(rare0) < pos(head1));
+    }
 }

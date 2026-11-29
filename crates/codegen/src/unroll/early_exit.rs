@@ -343,4 +343,21 @@ mod tests {
         assert_eq!(func.blocks.len(), before + 6);
         verify(&func, crate::Target::host()).unwrap();
     }
+
+    #[test]
+    fn early_exit_unrolls_on_x64_target() {
+        let mut func = build_scan_loop(false);
+        let before = func.blocks.len();
+        let domain = crate::unroll::run(
+            &mut func,
+            crate::Target::find("x86_64-unknown-linux-gnu").unwrap(),
+        );
+        assert!(!domain.is_empty());
+        assert!(func.blocks.len() > before);
+        verify(
+            &func,
+            crate::Target::find("x86_64-unknown-linux-gnu").unwrap(),
+        )
+        .unwrap();
+    }
 }
