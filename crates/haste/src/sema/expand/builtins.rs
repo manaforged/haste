@@ -204,7 +204,11 @@ impl Writer {
                 .map_err(|error| anyhow!("{} is not UTF-8: {error}", path.display()))
         };
         match site.builtin {
-            Builtin::Include => out.lexed(&text(bytes)?),
+            Builtin::Include => {
+                let text = text(bytes)?;
+                let included = Source::parse(path, text)?;
+                out.copy_range(&included, 0, included.len());
+            }
             Builtin::IncludeStr => out.lexed(&format!("{:?}", text(bytes)?)),
             _ => out.lexed(&builtin::byte_string(&bytes)),
         }
@@ -403,5 +407,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(decoded.len(), payload.len());
         assert_eq!(decoded.as_slice(), payload.as_bytes());
+    }
+
+    #[test]
+    fn include_preserves_delimited_token_trees() {
+        let dir = std::env::temp_dir().join(format!("haste_include_tt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let inc_path = dir.join("frag.rs");
+        let rs_path = dir.join("lib.rs");
+        std::fs::write(&inc_path, "load_manually! { fn foo(a: i32) -> i32; }").expect("write");
+        let call_src = Source::parse(rs_path.clone(), r#"("frag.rs")"#.to_owned()).expect("parse");
+        let mut krate = Crate::default();
+        krate.files.push(Arc::new(File::new(
+            Source::parse(PathBuf::from(&rs_path), "fn main() {}".to_owned()).expect("parse dummy"),
+            Default::default(),
+            false,
+        )));
+        let outline = Outline {
+            roots: vec![Root {
+                unit: 0,
+                name: "test".to_owned(),
+                path: rs_path.clone(),
+                edition: "2021".to_owned(),
+                role: Role::Lib,
+                proc_macro: false,
+            }],
+            crates: vec![krate],
+            deps: vec![Vec::new()],
+            cache: Default::default(),
+            procs: HashMap::default(),
+            pins: vec![None],
+        };
+        let names = Names::default();
+        let mut cx = Context::new(&outline, &names, Cache::default());
+        let writer = Writer::new(
+            ModRef {
+                krate: 0,
+                module: 0,
+            },
+            0,
+        );
+        let run = Run {
+            src: &call_src,
+            from: 0,
+            shift: 0,
+            depth: 0,
+            call: (&call_src, 0),
+        };
+        let site = Site {
+            builtin: Builtin::Include,
+            krate: 0,
+            start: 0,
+            open: 0,
+        };
+        let mut out = Tokens::default();
+        assert!(
+            writer
+                .builtin(&mut cx, run, site, &mut out)
+                .expect("include expands")
+        );
+        let tokens = out.finish(rs_path).expect("finish tokens");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tokens.text(0), "load_manually");
+        assert_eq!(tokens.text(1), "!");
+        assert_eq!(tokens.text(2), "{");
+        assert_eq!(tokens.text(tokens.len() - 1), "}");
+        assert!(tokens.len() >= 10);
     }
 }
