@@ -69,6 +69,9 @@ impl Infer<'_, '_> {
                 target: target.map(|(block, _)| block),
             },
         );
+        if let Kind::Var(index) = *self.cx.types.kind(self.resolve(args[1])) {
+            self.set_diverging(index as usize);
+        }
         Ok(args[1])
     }
 

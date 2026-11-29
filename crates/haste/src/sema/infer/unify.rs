@@ -196,7 +196,7 @@ impl Infer<'_, '_> {
         self.cx.types.intern(kind(self.vars.len() as u32 - 1))
     }
 
-    fn set_diverging(&mut self, index: usize) {
+    pub(super) fn set_diverging(&mut self, index: usize) {
         if self.var_diverges.len() <= index {
             self.var_diverges
                 .resize(self.vars.len().max(index + 1), false);

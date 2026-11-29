@@ -343,6 +343,7 @@ fn check_impl_method_compat(
     let (Ok(impl_sig), Ok(trait_sig)) = (cx.signature(impl_item), cx.signature(trait_item)) else {
         return Ok(());
     };
+    check_impl_method_lifetimes(cx, trait_item, &trait_sig, impl_item, &impl_sig, name)?;
     if impl_sig.is_unsafe != trait_sig.is_unsafe {
         let label = if trait_sig.is_unsafe {
             "expected unsafe fn, found safe fn"
@@ -418,6 +419,80 @@ fn check_impl_method_compat(
         Ok(Some(err)) => Err(err.into()),
         _ => Ok(()),
     }
+}
+
+fn count_bounded_lifetimes(sig: &Signature, src: &crate::outline::source::Source) -> usize {
+    let lt_names: Vec<&str> = sig
+        .generics
+        .iter()
+        .filter(|g| matches!(g.kind, crate::body::sig::GenericKind::Lifetime))
+        .map(|g| src.text(g.name))
+        .collect();
+    if lt_names.is_empty() {
+        return 0;
+    }
+    let mut early = vec![false; lt_names.len()];
+    let mut mark = |name: &str| {
+        if let Some(pos) = lt_names.iter().position(|&n| n == name) {
+            early[pos] = true;
+        }
+    };
+    for g in &sig.generics {
+        if !matches!(g.kind, crate::body::sig::GenericKind::Lifetime) {
+            continue;
+        }
+        let bounds = sig.body.list(g.bounds);
+        if bounds.is_empty() {
+            continue;
+        }
+        mark(src.text(g.name));
+        for &b_id in bounds {
+            if let crate::body::Bound::Lifetime(lt) = sig.body.bounds[b_id as usize] {
+                mark(src.text(lt));
+            }
+        }
+    }
+    for pred in &sig.predicates {
+        let Some(lhs) = pred.lifetime else {
+            continue;
+        };
+        let bounds = sig.body.list(pred.bounds);
+        if bounds.is_empty() {
+            continue;
+        }
+        mark(src.text(lhs));
+        for &b_id in bounds {
+            if let crate::body::Bound::Lifetime(lt) = sig.body.bounds[b_id as usize] {
+                mark(src.text(lt));
+            }
+        }
+    }
+    early.into_iter().filter(|&b| b).count()
+}
+
+fn check_impl_method_lifetimes(
+    cx: &Context<'_>,
+    trait_item: ItemRef,
+    trait_sig: &Signature,
+    impl_item: ItemRef,
+    impl_sig: &Signature,
+    name: &str,
+) -> Result<()> {
+    let trait_src = cx.item(trait_item).0;
+    let impl_src = cx.item(impl_item).0;
+    let trait_early = count_bounded_lifetimes(trait_sig, trait_src);
+    let impl_early = count_bounded_lifetimes(impl_sig, impl_src);
+    if trait_early != impl_early {
+        return Err(Diagnostic::new(
+            DiagnosticKind::Borrow,
+            format!("lifetime parameters or bounds on method `{name}` do not match the trait declaration"),
+        )
+        .with_span(item_name_span(cx, impl_item))
+        .with_primary_label("lifetimes do not match method in trait")
+        .with_label(item_name_span(cx, trait_item), "lifetimes in impl do not match this method in trait")
+        .into());
+    }
+    Ok(())
 }
 
 fn compat_diag(

@@ -262,10 +262,10 @@ pub(super) fn infer_after_compiler_made(
         && !cx.outline.crates[item.krate as usize].env.fixed
         && matches!(typed.shape, Shape::Body)
     {
+        super::borrow::check(cx, item, (&body, &sig), src, &typed)?;
         if let Some(block) = cx.owner_impl(item) {
             poly::check_trait_impl_block(cx, block)?;
         }
-        super::borrow::check(cx, item, (&body, &sig), src, &typed)?;
     }
     settle(cx, (item, substs), typed)
 }

@@ -2,6 +2,7 @@ mod args;
 mod call_out;
 pub(super) mod closure;
 mod drop_ptr;
+mod rpit_auto;
 mod types;
 mod variance;
 mod variance_ast;

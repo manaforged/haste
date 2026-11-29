@@ -416,3 +416,213 @@ fn zip_map_collect_peels_borrow_free_side_and_rejects_escape() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const MINI_CORE: &str = concat!(
+    "pub mod marker {\n",
+    "    #[lang = \"sized\"] pub trait Sized {}\n",
+    "    #[lang = \"copy\"] pub trait Copy {}\n",
+    "    #[lang = \"send\"] pub unsafe auto trait Send {}\n",
+    "}\n",
+    "#[lang = \"drop\"] pub trait Drop { fn drop(&mut self); }\n",
+);
+
+fn find_impl_method_with_body(
+    outline: &crate::outline::Outline,
+    name: &str,
+) -> crate::names::ItemRef {
+    let file = &outline.crates[1].files[0];
+    file.items
+        .items
+        .iter()
+        .enumerate()
+        .find_map(|(i, it)| {
+            (it.body.is_some() && it.name.is_some_and(|n| file.source.text(n) == name)).then_some(
+                crate::names::ItemRef {
+                    krate: 1,
+                    file: 0,
+                    item: i as u32,
+                },
+            )
+        })
+        .unwrap_or_else(|| panic!("no item with body named {name}"))
+}
+
+#[test]
+fn self_borrowing_mut_arg_loop_rejected_single_call_accepted() {
+    let app_src = concat!(
+        "fn take_self_ref<'a>(x: &'a mut [&'a mut u32]) {}\n",
+        "fn bad_loop() {\n",
+        "    let mut v = 0u32;\n",
+        "    let mut a = [&mut v];\n",
+        "    loop {\n",
+        "        take_self_ref(&mut a);\n",
+        "    }\n",
+        "}\n",
+        "fn ok_single() {\n",
+        "    let mut v = 0u32;\n",
+        "    let mut a = [&mut v];\n",
+        "    take_self_ref(&mut a);\n",
+        "}\n",
+    );
+    let (dir, outline, names) = load_borrow_fixture("self_borrow_loop", "2021", MINI_CORE, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(&mut cx, find_app_item(&outline, "ok_single"), Substs::EMPTY)
+        .expect("single call to self-borrowing mut ref without later use must pass");
+    let err = run_borrow_on_item(&mut cx, find_app_item(&outline, "bad_loop"), Substs::EMPTY)
+        .expect_err("looping call to self-borrowing mut ref must fail");
+    assert!(err.to_string().contains("error[borrow]"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mut_deref_coercion_through_shared_ref_is_borrow_error() {
+    let app_src = concat!(
+        "struct X<T>(T);\n",
+        "struct Y;\n",
+        "fn bar<T>(_: &mut X<T>) {}\n",
+        "fn id<T>(_: &mut T) {}\n",
+        "fn bad_mut_deref() {\n",
+        "    let x = X(Y);\n",
+        "    let mut xm = &x;\n",
+        "    bar(&mut xm);\n",
+        "}\n",
+        "fn ok_generic_ref() {\n",
+        "    let x = X(Y);\n",
+        "    let mut xm = &x;\n",
+        "    id(&mut xm);\n",
+        "}\n",
+    );
+    let (dir, outline, names) = load_borrow_fixture("mut_deref_shared", "2021", MINI_CORE, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_generic_ref"),
+        Substs::EMPTY,
+    )
+    .expect("generic &mut T should accept &mut &X without derefing");
+    let err = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_mut_deref"),
+        Substs::EMPTY,
+    )
+    .expect_err("mut deref coercion through & must fail");
+    assert!(err.to_string().contains("error[borrow]"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trait_impl_early_bound_lifetime_mismatch_and_body_borrow() {
+    let app_src = concat!(
+        "struct Inv<'a>(&'a mut &'a isize);\n",
+        "trait Foo<'a> {\n",
+        "    fn no_bound<'b>(self, b: Inv<'b>);\n",
+        "    fn okay_bound<'b, 'c: 'a + 'b>(self, b: Inv<'b>, c: Inv<'c>);\n",
+        "}\n",
+        "struct S;\n",
+        "impl<'a> Foo<'a> for S {\n",
+        "    fn no_bound<'b: 'a>(self, _b: Inv<'b>) {}\n",
+        "    fn okay_bound<'b, 'c: 'b>(self, _b: Inv<'b>, _c: Inv<'c>) {}\n",
+        "}\n",
+        "trait BadArity {\n",
+        "    fn example(val: ());\n",
+        "}\n",
+        "struct T1(i32);\n",
+        "impl BadArity for T1 {\n",
+        "    fn example(&self, input: &i32) {\n",
+        "        *input = self.0;\n",
+        "    }\n",
+        "}\n",
+    );
+    let (dir, outline, names) =
+        load_borrow_fixture("trait_impl_lt_body", "2021", MINI_CORE, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    let lt_err = run_borrow_on_item(
+        &mut cx,
+        find_impl_method_with_body(&outline, "no_bound"),
+        Substs::EMPTY,
+    )
+    .expect_err("early-bound lifetime mismatch in trait impl must fail");
+    assert!(lt_err.to_string().contains("error[borrow]"), "{lt_err}");
+    let body_err = run_borrow_on_item(
+        &mut cx,
+        find_impl_method_with_body(&outline, "example"),
+        Substs::EMPTY,
+    )
+    .expect_err("body borrow error must still fire when impl arity mismatches trait");
+    assert!(body_err.to_string().contains("error[borrow]"), "{body_err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edition_2021_rpit_auto_trait_uncaptured_lifetime_rejected() {
+    let core_src = concat!(
+        "pub mod marker {\n",
+        "    #[lang = \"sized\"] pub trait Sized {}\n",
+        "    #[lang = \"copy\"] pub trait Copy {}\n",
+        "    #[lang = \"send\"] pub unsafe auto trait Send {}\n",
+        "}\n",
+        "#[lang = \"drop\"] pub trait Drop { fn drop(&mut self); }\n",
+        "pub trait Future { type Output; }\n",
+    );
+    let app_src = concat!(
+        "use core::Future;\n",
+        "use core::marker::Send;\n",
+        "struct Simple;\n",
+        "impl Future for Simple { type Output = (); }\n",
+        "trait Load<'a>: Sized {}\n",
+        "impl<'a> Load<'a> for &'a u8 {}\n",
+        "fn force_send<T: Send>(_: T) {}\n",
+        "fn load<'a, T: Load<'a>>(_: T) -> impl Future { Simple }\n",
+        "fn bad_send() {\n",
+        "    let local = 0u8;\n",
+        "    force_send(load(&local));\n",
+        "}\n",
+        "fn ok_no_send() {\n",
+        "    let local = 0u8;\n",
+        "    let _ = load(&local);\n",
+        "}\n",
+    );
+    let (dir, outline, names) = load_borrow_fixture("rpit_auto_2021", "2021", core_src, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_no_send"),
+        Substs::EMPTY,
+    )
+    .expect("without Send requirement, edition 2021 RPIT call must pass");
+    let err = run_borrow_on_item(&mut cx, find_app_item(&outline, "bad_send"), Substs::EMPTY)
+        .expect_err("Send on edition 2021 RPIT with uncaptured lifetime bound must fail");
+    assert!(err.to_string().contains("error[borrow]"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ref_scalar_mul_propagates_int_type_to_borrow_check() {
+    let core_src = concat!(
+        "#[lang = \"drop\"] pub trait Drop { fn drop(&mut self); }\n",
+        "#[lang = \"mul\"]\n",
+        "pub trait Mul<Rhs = Self> {\n",
+        "    type Output;\n",
+        "    fn mul(self, rhs: Rhs) -> Self::Output;\n",
+        "}\n",
+        "impl Mul<&u32> for &u32 { type Output = u32; fn mul(self, rhs: &u32) -> u32 { *self * *rhs } }\n",
+        "impl Mul<&u32> for u32 { type Output = u32; fn mul(self, rhs: &u32) -> u32 { self * *rhs } }\n",
+    );
+    let app_src = concat!(
+        "fn bad_immut_assign() -> u32 {\n",
+        "    let a = 0;\n",
+        "    a = &0 * &1 * &2;\n",
+        "    a\n",
+        "}\n",
+    );
+    let (dir, outline, names) = load_borrow_fixture("ref_scalar_mul", "2021", core_src, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    let err = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_immut_assign"),
+        Substs::EMPTY,
+    )
+    .expect_err("assigning ref-scalar mul to immutable u32 local must fail in borrowck");
+    assert!(err.to_string().contains("error[borrow]"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
