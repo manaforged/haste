@@ -379,7 +379,7 @@ impl Checker<'_, '_> {
         self.check_caller_lt_sources(expr, &sources, requires_static, req_named_lts, outer_hrtb)
     }
 
-    fn check_caller_lt_sources(
+    pub(super) fn check_caller_lt_sources(
         &mut self,
         expr: ExprId,
         sources: &[BorrowSource],

@@ -10,7 +10,7 @@ use super::super::calls::{Lifetimes, recv_ref_mut};
 use super::super::checks::{collect_ast_invariant_lifetimes, collect_ast_variance};
 use super::super::places::{Place, PlaceStep};
 use super::super::propagate::BorrowSource;
-use super::super::{Checker, State};
+use super::super::{Checker, Loan, State};
 
 enum CallOutDst {
     Place {
@@ -66,10 +66,12 @@ impl Checker<'_, '_> {
         } else {
             arg_sources
         };
+        let fn_src = fn_item.map_or(self.src, |item| self.cx.item(item).0);
+        self.pin_self_borrowing_mut_args(sig, fn_src, param_args, state);
+        self.check_rpit_auto_trait_args(sig, fn_item, has_self_arg, arg_ids, state)?;
         if param_args.len() < 2 || sig.params.len() < 2 {
             return Ok(());
         }
-        let fn_src = fn_item.map_or(self.src, |item| self.cx.item(item).0);
         for (dst_idx, &dst_id) in param_args.iter().enumerate() {
             let Some(&(_, dst_ast)) = sig.params.get(dst_idx) else {
                 continue;
@@ -96,6 +98,67 @@ impl Checker<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn pin_self_borrowing_mut_args(
+        &mut self,
+        sig: &Signature,
+        fn_src: &Source,
+        param_args: &[u32],
+        state: &mut State,
+    ) {
+        for (idx, &arg_id) in param_args.iter().enumerate() {
+            let Some(&(_, param_ast)) = sig.params.get(idx) else {
+                continue;
+            };
+            let AstTy::Ref {
+                mutable: true,
+                lifetime: Some(lt),
+                ty: inner_ast,
+            } = *sig.body.ty(param_ast)
+            else {
+                continue;
+            };
+            let lt_name = fn_src.text(lt);
+            if lt_name == "'_" {
+                continue;
+            }
+            let mut inner_lts = Lifetimes::default();
+            collect_ty_lifetimes(&sig.body, fn_src, inner_ast, &mut inner_lts);
+            let same_lt = inner_lts.named.iter().any(|&n| n == lt_name)
+                || (lt_name == "'static" && inner_lts.saw_static);
+            if !same_lt {
+                continue;
+            }
+            let arg = ExprId(arg_id);
+            let arg_unwrapped = self.unwrap_parens(arg);
+            let place = match *self.body.expr(arg_unwrapped) {
+                Expr::Ref {
+                    mutable: true,
+                    raw: false,
+                    expr: inner,
+                } => self.root_place(inner),
+                _ if self.is_mut_ref_ty(self.expr_ty(arg)) => self.root_place(arg_unwrapped),
+                _ => None,
+            };
+            let Some(place) = place else {
+                continue;
+            };
+            let loan = Loan {
+                target: place.local,
+                steps: place.steps,
+                holder: Some(place.local),
+                mutable: true,
+                through_ref: place.through_ref,
+                two_phase: false,
+                env_only: false,
+                origin_only: false,
+                site: Some(arg),
+            };
+            if !state.loans.contains(&loan) {
+                state.loans.push(loan);
+            }
+        }
     }
 
     fn call_out_dst(

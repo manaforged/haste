@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 
 use crate::RECURSION_LIMIT;
+use crate::diag::DiagnosticKind;
 use crate::names::ItemRef;
 use crate::outline::item::ItemKind;
 
@@ -333,6 +334,23 @@ impl Infer<'_, '_> {
             }
             self.unify(fb_ty, to)?;
             return Ok(Some(Coercion::Deref(fb_steps, self.resolve(to))));
+        }
+        if mutability == Mut::Mut
+            && matches!(self.cx.types.kind(ty), Kind::Ref(Mut::Not, _))
+            && self.probe(|infer| {
+                infer
+                    .deref_coercion(ty, to, Mut::Not)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            return Err(self.diag_expr(
+                DiagnosticKind::Borrow,
+                self.current_expr,
+                "cannot borrow data in a `&` reference as mutable",
+                "cannot borrow as mutable",
+            ));
         }
         Ok(None)
     }

@@ -5,7 +5,7 @@ use crate::diag::DiagnosticKind;
 use crate::names::{ItemRef, Primitive};
 
 use super::super::super::summary::OpCheck;
-use super::super::super::ty::{Kind, Ty, float_bits, int_info};
+use super::super::super::ty::{Kind, Mut, Ty, float_bits, int_info};
 use super::super::{Infer, Res};
 
 impl Infer<'_, '_> {
@@ -97,7 +97,8 @@ impl Infer<'_, '_> {
             let out = if is_compare(op) {
                 self.cx.types.bool()
             } else {
-                self.fresh(Kind::Var)
+                self.pending_ref_scalar_out(op, left, right)?
+                    .unwrap_or_else(|| self.fresh(Kind::Var))
             };
             self.operands.push((expr, op, (left, right), out));
             return Ok(out);
@@ -314,6 +315,38 @@ impl Infer<'_, '_> {
             Kind::Var(_) => true,
             Kind::Ref(_, inner) => self.unknown_operand(*inner) || self.is_num_var(*inner),
             _ => false,
+        }
+    }
+
+    fn pending_ref_scalar_out(&mut self, op: BinOp, left: Ty, right: Ty) -> Result<Option<Ty>> {
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            return Ok(None);
+        }
+        let l = self.peel_shared_ref(left);
+        let r = self.peel_shared_ref(right);
+        let both_int = self.is_int(l) && self.is_int(r);
+        let both_float = self.is_float(l) && self.is_float(r);
+        if !(both_int || both_float) {
+            return Ok(None);
+        }
+        let has_var = matches!(
+            self.cx.types.kind(self.resolve(l)),
+            Kind::IntVar(_) | Kind::FloatVar(_)
+        ) || matches!(
+            self.cx.types.kind(self.resolve(r)),
+            Kind::IntVar(_) | Kind::FloatVar(_)
+        );
+        if !has_var {
+            return Ok(None);
+        }
+        self.unify(l, r)?;
+        Ok(Some(l))
+    }
+
+    fn peel_shared_ref(&self, ty: Ty) -> Ty {
+        match *self.cx.types.kind(self.resolve(ty)) {
+            Kind::Ref(Mut::Not, inner) => self.resolve(inner),
+            _ => self.resolve(ty),
         }
     }
 
