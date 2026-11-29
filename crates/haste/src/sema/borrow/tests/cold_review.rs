@@ -161,3 +161,153 @@ fn cold_review_soundness_fixes() {
     .expect("const call in array repeat count must not panic on Ty::NONE");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn base_db_unlock_regressions() {
+    let app_src = concat!(
+        "mod inner { pub trait Base: 'static {} pub trait Db: Base {} }\n",
+        "fn need_static<T: ?Sized + 'static>(_: &T) {}\n",
+        "pub struct Handle;\n",
+        "const _: () = {\n",
+        "    use inner as zalsa;\n",
+        "    impl Handle {\n",
+        "        pub fn use_db<D: ?Sized + zalsa::Db>(db: &D) { need_static(db); }\n",
+        "    }\n",
+        "};\n",
+        "pub trait Marker {}\n",
+        "pub struct Dispatch<T>(core::marker::PhantomData<T>);\n",
+        "impl<T: Marker> Dispatch<T> { pub fn check() {} }\n",
+        "pub trait Fallback<T> { fn check(); }\n",
+        "impl<T: 'static> Fallback<T> for Dispatch<T> { fn check() {} }\n",
+        "pub fn ok_inherent_trait_fallback() { Dispatch::<u32>::check(); }\n",
+        "pub struct Entry<'a, V>(&'a mut V);\n",
+        "impl<'a, V> Entry<'a, V> { pub fn into_mut(self) -> &'a mut V { self.0 } }\n",
+        "pub trait MapLike<V> { type E<'a> where Self: 'a; fn take<'a>(e: Self::E<'a>) -> &'a mut V where Self: 'a; }\n",
+        "pub struct Holder<K, V>(core::marker::PhantomData<(K, V)>);\n",
+        "impl<K, V> MapLike<V> for Holder<K, V> {\n",
+        "    type E<'a> = Entry<'a, V> where Self: 'a;\n",
+        "    fn take<'a>(e: Self::E<'a>) -> &'a mut V where Self: 'a { e.into_mut() }\n",
+        "}\n",
+        "pub struct MyBox<T>(T);\n",
+        "impl<T> core::ops::Deref for MyBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\n",
+        "impl<T> core::ops::DerefMut for MyBox<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }\n",
+        "pub struct Outer<'a, V>(Entry<'a, MyBox<V>>);\n",
+        "pub struct Val(u32);\n",
+        "impl Val { pub fn as_mut_u32(&mut self) -> &mut u32 { &mut self.0 } }\n",
+        "impl<'a> Outer<'a, Val> {\n",
+        "    pub fn ok_deref_call_mut(self) -> &'a mut u32 { self.0.into_mut().as_mut_u32() }\n",
+        "}\n",
+        "pub enum Action<'b> { Keep, Replace(&'b u32) }\n",
+        "pub struct Buf(u32);\n",
+        "impl Buf { pub fn get(&self) -> &u32 { &self.0 } pub fn set(&mut self, v: u32) { self.0 = v; } }\n",
+        "pub fn ok_hrtb_outer_ret<'b>(v: &mut Buf, cb: &mut dyn core::ops::FnMut(&u32) -> Action<'b>) {\n",
+        "    let cur = v.get();\n",
+        "    match cb(cur) {\n",
+        "        Action::Keep => { let _ = *cur; }\n",
+        "        Action::Replace(s) => { let _ = *cur; v.set(*s); }\n",
+        "    }\n",
+        "}\n",
+        "pub trait Cfg { type View: ?Sized; }\n",
+        "pub struct CfgImpl;\n",
+        "impl Cfg for CfgImpl { type View = dyn inner::Db; }\n",
+        "pub struct Ing<C: Cfg>(core::cell::UnsafeCell<u32>, core::marker::PhantomData<C>);\n",
+        "impl<C: Cfg> Ing<C> {\n",
+        "    pub fn fetch<'db>(&'db self, _db: &'db C::View) -> &'db u32 { loop {} }\n",
+        "}\n",
+        "pub fn ok_method_local_lt<'db>(ing: &'db Ing<CfgImpl>, db: &'db dyn inner::Db) -> &'db u32 {\n",
+        "    ing.fetch(db)\n",
+        "}\n",
+        "pub struct Slot<'a>(core::cell::UnsafeCell<&'a u32>);\n",
+        "impl<'a> Slot<'a> { pub fn put<'db: 'a>(&'db self, _x: &'db u32) {} }\n",
+        "pub fn bad_method_local_outlives<'a>(slot: &'a Slot<'a>) {\n",
+        "    let local = 1u32;\n",
+        "    slot.put(&local);\n",
+        "}\n",
+        "pub trait Tag<'a>: 'static {}\n",
+        "pub struct Wrap<T: ?Sized>(core::marker::PhantomData<T>);\n",
+        "pub fn make_tag<'a>(_x: &'a u32) -> Wrap<dyn Tag<'a>> { Wrap(core::marker::PhantomData) }\n",
+        "pub fn bad_static_trait_with_lt<'a>() -> Wrap<dyn Tag<'a>> {\n",
+        "    let local = 1u32;\n",
+        "    make_tag(&local)\n",
+        "}\n",
+    );
+    let core_src = format!(
+        "{MIN_CORE_TRAITS}\n{}",
+        concat!(
+            "pub mod marker { pub struct PhantomData<T: ?Sized>; }\n",
+            "pub mod cell { #[lang = \"unsafe_cell\"] pub struct UnsafeCell<T: ?Sized>(T); }\n",
+            "pub mod ops {\n",
+            "    #[lang = \"deref\"] pub trait Deref { type Target: ?Sized; fn deref(&self) -> &Self::Target; }\n",
+            "    #[lang = \"deref_mut\"] pub trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }\n",
+            "    #[lang = \"fn_once\"] pub trait FnOnce<Args> { type Output; fn call_once(self, args: Args) -> Self::Output; }\n",
+            "    #[lang = \"fn_mut\"] pub trait FnMut<Args>: FnOnce<Args> { fn call_mut(&mut self, args: Args) -> Self::Output; }\n",
+            "}\n",
+        ),
+    );
+    let (dir, outline, names) =
+        load_borrow_fixture("basedb_unlock_reg", "2021", &core_src, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_inherent_trait_fallback"),
+        Substs::EMPTY,
+    )
+    .expect("unsatisfied inherent impl bound must fall back to trait impl in scope");
+    let k_p = cx.types.intern(crate::sema::ty::Kind::Param(0));
+    let v_p = cx.types.intern(crate::sema::ty::Kind::Param(1));
+    let kv = cx.types.intern_substs(&[k_p, v_p]);
+    let take_item = {
+        let app = outline.crates.len() - 1;
+        outline.crates[app]
+            .files
+            .iter()
+            .enumerate()
+            .find_map(|(f, file)| {
+                file.items.items.iter().enumerate().find_map(|(i, item)| {
+                    (item.body.is_some()
+                        && item.name.is_some_and(|n| file.source.text(n) == "take"))
+                    .then_some(crate::names::ItemRef {
+                        krate: app as u32,
+                        file: f as u32,
+                        item: i as u32,
+                    })
+                })
+            })
+            .expect("impl take item")
+    };
+    run_borrow_on_item(&mut cx, take_item, kv)
+        .expect("where Self: 'a must satisfy return lifetime 'a for GAT param");
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_deref_call_mut"),
+        Substs::EMPTY,
+    )
+    .expect("auto-deref mut method on &mut Box<T> call result must not flag temp");
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_hrtb_outer_ret"),
+        Substs::EMPTY,
+    )
+    .expect("impl FnMut(&T) -> Action<'b> must not tie input borrow to outer 'b");
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_method_local_lt"),
+        Substs::EMPTY,
+    )
+    .expect("method-local lifetime &'db C::View must not tie into interior-mutable self");
+    let e_put = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_method_local_outlives"),
+        Substs::EMPTY,
+    )
+    .expect_err("inline <'db: 'a> bound on method-local lifetime must not bypass self tie");
+    assert!(e_put.to_string().contains("error[borrow]"), "got: {e_put}");
+    let e_tag = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_static_trait_with_lt"),
+        Substs::EMPTY,
+    )
+    .expect_err("dyn Tag<'a> with 'static supertrait must still hold borrow for 'a");
+    assert!(e_tag.to_string().contains("error[borrow]"), "got: {e_tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

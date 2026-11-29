@@ -250,7 +250,25 @@ impl Checker<'_, '_> {
         let (sig_src, _) = self.cx.item(item);
         let mut p_lts = Lifetimes::default();
         collect_ty_lifetimes(&s.body, sig_src, param_ty, &mut p_lts);
-        let fresh_ref = matches!(s.body.ty(param_ty), AstTy::Ref { lifetime: None, .. });
+        let fresh_ref = match *s.body.ty(param_ty) {
+            AstTy::Ref { lifetime: None, .. } => true,
+            AstTy::Ref {
+                lifetime: Some(lt), ..
+            } => {
+                let lt_name = sig_src.text(lt);
+                lt_name != "'static"
+                    && !self_lts.named.contains(&lt_name)
+                    && s.generics
+                        .iter()
+                        .any(|g| g.kind == GenericKind::Lifetime && sig_src.text(g.name) == lt_name)
+                    && !lifetime_outlives(s, sig_src, lt_name, "'static")
+                    && !self_lts
+                        .named
+                        .iter()
+                        .any(|&s_lt| lifetime_outlives(s, sig_src, lt_name, s_lt))
+            }
+            _ => false,
+        };
         let mut bounds_keep_env = true;
         if let AstTy::ImplTrait(_, bounds) = *s.body.ty(param_ty) {
             bounds_keep_env = s.body.list(bounds).iter().any(|&b| {

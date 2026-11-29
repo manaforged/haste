@@ -432,7 +432,7 @@ impl Cursor<'_> {
         Ok(self.push_expr(start, Expr::Path(path)))
     }
 
-    fn expanded(&mut self, block: u32, start: u32) -> Result<ExprId> {
+    pub(super) fn expanded(&mut self, block: u32, start: u32) -> Result<ExprId> {
         let (at, end) = (self.at, self.end);
         let first_expr = self.body.expr_ends.len();
         let first_pat = self.body.pat_spans.len();

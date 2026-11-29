@@ -699,6 +699,8 @@ pub(crate) fn detached<T>(
     let src = &cx.file(item).source;
     let home = cx.module_of(item)?;
     let mut infer = Infer::start(cx, (&body, &sig, src), home);
+    infer.root = item.declaring_body();
+    infer.frame_item = Some(item);
     run(&mut infer)
 }
 

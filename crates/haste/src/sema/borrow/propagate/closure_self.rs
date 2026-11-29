@@ -377,3 +377,28 @@ impl Checker<'_, '_> {
         (srcs, marked)
     }
 }
+
+impl Checker<'_, '_> {
+    pub(super) fn method_recv_borrow_sources(
+        &mut self,
+        call: ExprId,
+        recv: ExprId,
+        mutable: bool,
+        state: &super::super::State,
+    ) -> Vec<super::BorrowSource> {
+        let derefs = self.typed.adjusts.get(&call).map_or(0, |a| a.derefs);
+        let Some(mut p) = self.root_place(recv) else {
+            if derefs > 0 && self.is_ref_ty(self.expr_ty(recv)) {
+                return super::clamp_mut(
+                    self.expr_borrow_sources_inner(recv, state, true, None),
+                    mutable,
+                );
+            }
+            return self.non_place_borrow_sources(recv, mutable, state, None);
+        };
+        if derefs > 0 {
+            self.apply_deref_steps(call, self.expr_ty(recv), derefs, &mut p);
+        }
+        self.place_to_sources(&p, mutable, state)
+    }
+}

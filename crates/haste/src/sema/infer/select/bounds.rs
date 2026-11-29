@@ -28,7 +28,7 @@ const WEAKER_THAN_SIZED: [&str; 2] = ["meta_sized", "pointee_sized"];
 const SIZED_ONLY: [&str; 3] = ["sized", "copy", "clone"];
 
 impl<'a> Infer<'_, 'a> {
-    pub(super) fn bounds_hold(
+    pub(in super::super) fn bounds_hold(
         &mut self,
         block: ImplRef,
         impl_args: &[Ty],

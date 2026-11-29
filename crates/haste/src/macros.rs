@@ -517,11 +517,30 @@ pub fn load(compilation: &mut Compilation, asks: Requests) -> Result<Answer> {
                     &file.items.items[run.item as usize],
                 )
                 .map_or(ProcKind::Bang, |(_, kind)| kind);
-                let caller = infer_caller(&compilation.outline, *run, kind, text);
+                let sample = if kind == ProcKind::Attribute {
+                    let (len_s, rest) = text.split_once('\0').unwrap_or(("0", text));
+                    let len = len_s.parse::<usize>().unwrap_or(0).min(rest.len());
+                    &rest[len..]
+                } else {
+                    text.as_str()
+                };
+                let caller = infer_caller(&compilation.outline, *run, kind, sample);
                 (*run, kind, caller)
             })
             .collect();
-        let inputs: Vec<Vec<String>> = procs.iter().map(|(_, text)| vec![text.clone()]).collect();
+        let inputs: Vec<Vec<String>> = procs
+            .iter()
+            .zip(&calls)
+            .map(|((_, text), &(_, kind, _))| {
+                if kind == ProcKind::Attribute {
+                    let (len_s, rest) = text.split_once('\0').unwrap_or(("0", text));
+                    let len = len_s.parse::<usize>().unwrap_or(0).min(rest.len());
+                    vec![rest[..len].to_owned(), rest[len..].to_owned()]
+                } else {
+                    vec![text.clone()]
+                }
+            })
+            .collect();
         let outputs = run(compilation, &calls, &inputs)?;
         compilation
             .outline
@@ -704,4 +723,30 @@ pub(crate) fn bang_input(
     open: u32,
 ) -> String {
     render_tokens(Some((deps, krate)), src, open + 1, src.pair(open))
+}
+
+pub(crate) fn attr_input(
+    deps: &[(String, usize)],
+    krate: usize,
+    src: &Source,
+    attr: (u32, u32, u32),
+    item: (u32, u32),
+) -> String {
+    let scope = Some((deps, krate));
+    let (attr_start, path_end, attr_close) = attr;
+    let after = path_end + 1;
+    let args = if after < attr_close && matches!(src.text(after), "(" | "[" | "{") {
+        render_tokens(scope, src, after + 1, src.pair(after))
+    } else {
+        String::new()
+    };
+    let (item_start, item_end) = item;
+    let before = render_tokens(scope, src, item_start, attr_start);
+    let rest = render_tokens(scope, src, attr_close + 1, item_end);
+    let body = match (before.is_empty(), rest.is_empty()) {
+        (true, _) => rest,
+        (_, true) => before,
+        (false, false) => format!("{before} {rest}"),
+    };
+    format!("{}\0{args}{body}", args.len())
 }

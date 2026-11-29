@@ -378,14 +378,14 @@ impl Writer<'_> {
                 Shape::Tuple => format!(
                     "$crate::fmt::Formatter::debug_tuple(f, \"{label}\"){}.finish()",
                     fields
-                        .map(|(at, _)| format!(".field(__self_{at})"))
+                        .map(|(at, _)| format!(".field(&__self_{at})"))
                         .collect::<String>()
                 ),
                 Shape::Named => {
                     let each: String = fields
                         .map(|(at, field)| {
                             format!(
-                                ".field(\"{}\", __self_{at})",
+                                ".field(\"{}\", &__self_{at})",
                                 field.name.map_or("", |name| self.src.text(name))
                             )
                         })
