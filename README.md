@@ -41,7 +41,7 @@ If `Cargo.lock` or locked crates are missing, `haste` runs `cargo generate-lockf
 
 ## Benchmarks
 
-Resident-daemon edits (`haste build --daemon`) keep workspace state warm in `haste serve`, while one-shot `haste build` caches only dependency summaries on disk (`7.1–8.4 ms` vs `81.8–130 ms` on bundled `tests/diff`). Full tables, methodology, upstream `rust-lang/rust` UI results (`292 / 344` borrowck, `3,820 / 4,168` pass), and crate compatibility live in [BENCHMARKS.md](BENCHMARKS.md).
+Resident-daemon edits (`haste build --daemon`) keep workspace state warm in `haste serve`, while one-shot `haste build` caches only dependency summaries on disk (`7.1–8.4 ms` vs `81.8–130 ms` on bundled `tests/diff`). Full tables, methodology, upstream `rust-lang/rust` UI results (`329 / 344` borrowck, `3,820 / 4,168` pass), and crate compatibility live in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Benchmark | `haste` | `cargo` / `rustc` | Comparison |
 | --- | ---: | ---: | --- |
@@ -49,7 +49,7 @@ Resident-daemon edits (`haste build --daemon`) keep workspace state warm in `has
 | `tests/diff` edit, one-shot (`macOS ARM64` / `Linux x86-64`) | 81.8 ms / 130 ms | 140 ms / 80.4 ms | 1.7x faster / 0.6x |
 | 340-crate workspace leaf edit (daemon vs one-shot) | 22.3 ms / 2.35 s | 1.95 s | 87x faster / 2.35 s |
 | 340-crate workspace public-type edit (daemon vs one-shot) | 3.00 s / 2.35 s | 2.21 s | 3.00 s / 2.35 s |
-| `--release` AOT compute (5 kernels vs `rustc -O3`) | — | — | `0.68x–1.05x` (`<1.00x` = faster) |
+| `--release` AOT compute (5 kernels vs matched `rustc -O3 native+abort`) | — | — | `0.65x–1.03x` x86-64 / `0.74x–0.99x` ARM64 (`<1.00x` = faster) |
 
 ## Embed as a library
 
