@@ -79,12 +79,15 @@ impl Lower<'_, '_> {
         self.jump(head, &[]);
         self.enter(head);
         let address = self.address_or_dangling(place, each.iter)?;
-        let option = self.invoke(
+        self.in_loop_header += 1;
+        let next_res = self.invoke(
             SiteOrigin::Table(SiteKey::ForNext(expr)),
             next,
             next_substs,
             vec![address],
-        )?;
+        );
+        self.in_loop_header -= 1;
+        let option = next_res?;
         let Some(option) = self.spill(option, each.option)? else {
             bail!("`next` returned no value")
         };

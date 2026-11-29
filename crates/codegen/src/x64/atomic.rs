@@ -13,6 +13,21 @@ use crate::reloc::{RelocKind, StencilReloc};
 
 const SEQ_CST_FENCE: [u8; 6] = [0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00];
 
+fn is_identity_rmw(rmw: AtomicRmwOp, bytes: u32, imm: i64) -> bool {
+    let bits = bytes * 8;
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let val = (imm as u64) & mask;
+    match rmw {
+        AtomicRmwOp::Add | AtomicRmwOp::Sub | AtomicRmwOp::Or | AtomicRmwOp::Xor => val == 0,
+        AtomicRmwOp::And => val == mask,
+        _ => false,
+    }
+}
+
 const COPY_SCRATCH: [Reg; 4] = [Reg::Rax, Reg::Rdx, Reg::R11, Reg::Rsi];
 
 const VECTOR: u32 = 16;
@@ -409,8 +424,21 @@ impl Emit<'_> {
                     self.write(*value, target);
                 }
             }
-            Op::AtomicRmw(rmw, _, addr, value) => {
+            Op::AtomicRmw(rmw, ord, addr, value) => {
                 let res = result()?;
+                if !self.plan.fused[res.index()]
+                    && matches!(self.location(*value), Location::Imm(imm) if is_identity_rmw(*rmw, ty.bytes(), imm))
+                {
+                    if ord.is_seq_cst() {
+                        self.clear_flags();
+                        self.asm.bytes(&SEQ_CST_FENCE);
+                    }
+                    if !self.try_load_rip(*addr, res) {
+                        let target = self.atomic_target(*addr, Reg::Rcx, &[]);
+                        self.read(res, target);
+                    }
+                    return Ok(());
+                }
                 let out = if self.plan.fused[res.index()] && *rmw != AtomicRmwOp::Xchg {
                     self.lock_rmw(*rmw, size, *addr, *value);
                     Reg::Rax
@@ -579,5 +607,60 @@ mod tests {
         assert_ne!(scratch_mask(&func, find_op(Binary::UsubSat)) & 2, 0);
         assert_eq!(scratch_mask(&func, find_op(Binary::Umulhi)), 0);
         assert_eq!(scratch_mask(&func, find_op(Binary::Smulhi)), 0);
+    }
+
+    fn compile_rmw(rmw: AtomicRmwOp, ord: crate::ir::AtomicOrd, imm: i64) -> Vec<u8> {
+        let mut sig = Signature::new(CallConv::Native);
+        sig.params = vec![AbiParam::new(Type::I64)];
+        sig.returns = vec![AbiParam::new(Type::I64)];
+        let mut func = Function::new(sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let ptr = b.block_params(entry)[0];
+        let val = b.ins().iconst(Type::I64, imm);
+        let out = b.ins().atomic_rmw(Type::I64, rmw, ord, ptr, val);
+        b.ins().return_(&[out]);
+        crate::x64::compile(
+            &func,
+            crate::Target::find("x86_64-unknown-linux-gnu").expect("target"),
+        )
+        .expect("compile")
+        .bytes
+    }
+
+    #[test]
+    fn identity_rmw_lowers_without_shared_write() {
+        let seq_add0 = compile_rmw(AtomicRmwOp::Add, crate::ir::AtomicOrd::SeqCst, 0);
+        assert!(
+            seq_add0
+                .windows(SEQ_CST_FENCE.len())
+                .any(|w| w == SEQ_CST_FENCE)
+        );
+        assert!(!seq_add0.windows(4).any(|w| w == [0xF0, 0x48, 0x0F, 0xC1]));
+
+        let rel_add0 = compile_rmw(AtomicRmwOp::Add, crate::ir::AtomicOrd::Relaxed, 0);
+        assert!(
+            !rel_add0
+                .windows(SEQ_CST_FENCE.len())
+                .any(|w| w == SEQ_CST_FENCE)
+        );
+        assert!(!rel_add0.windows(4).any(|w| w == [0xF0, 0x48, 0x0F, 0xC1]));
+
+        let seq_and_all = compile_rmw(AtomicRmwOp::And, crate::ir::AtomicOrd::SeqCst, -1);
+        assert!(
+            seq_and_all
+                .windows(SEQ_CST_FENCE.len())
+                .any(|w| w == SEQ_CST_FENCE)
+        );
+        assert!(
+            !seq_and_all
+                .windows(4)
+                .any(|w| w == [0xF0, 0x48, 0x0F, 0xB1])
+        );
+
+        let seq_add1 = compile_rmw(AtomicRmwOp::Add, crate::ir::AtomicOrd::SeqCst, 1);
+        assert!(seq_add1.windows(4).any(|w| w == [0xF0, 0x48, 0x0F, 0xC1]));
     }
 }

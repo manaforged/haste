@@ -665,7 +665,7 @@ impl Copies {
         if !self.sole {
             return true;
         }
-        if stable_sole(cx, reached, index) && size <= budget().outline * 3 {
+        if stable_sole(cx, reached, index) && size <= budget().insts {
             return false;
         }
         hint == Some(Hint::Default) || (!self.bulky.is_empty() && self.repeated(index))
@@ -710,5 +710,16 @@ impl Copies {
         self.retry |= callee.form == Form::Compact || (self.sole && callee.form == Form::Dense);
         self.seen = self.seen.max(if bulky { Form::Dense } else { callee.form });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sole_compact_threshold_matches_release_insts() {
+        assert!(RELEASE_BUDGET.insts > RELEASE_BUDGET.outline * 3);
+        assert_eq!(RELEASE_BUDGET.insts, 500);
     }
 }
