@@ -449,6 +449,7 @@ impl Emit<'_> {
             Location::Float(location) => {
                 self.clobber_xmm(Xmm(location));
                 self.asm.movq_in(Xmm(location), reg);
+                self.clobber_reg(reg);
             }
             Location::Slot => self.store_reg_home(self.at(value), reg, self.ty(value).bytes()),
             _ => self.clobber_reg(reg),
@@ -554,5 +555,59 @@ pub(super) fn elide_shift_splats(
                 plan.elided[a.index()] = true;
             }
         }
+    }
+}
+
+#[cfg(all(test, unix, target_arch = "x86_64"))]
+mod tests {
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, CallConv, Function, IntCC, Signature, Type};
+    use crate::target::Target;
+    use crate::x64::compile;
+
+    fn build_float_const_clobbers_spill_fn() -> Function {
+        let mut sig = Signature::new(CallConv::Native);
+        sig.params.extend([AbiParam::new(Type::I64); 6]);
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = Function::new(sig);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        let mut keep = Vec::new();
+        for i in 0..16_i64 {
+            let k = b.ins().iconst(Type::I64, i + 1);
+            keep.push(b.ins().iadd(p[i as usize % 6], k));
+        }
+        let else_val = b.ins().iadd(p[1], p[2]);
+        let f64_one = b.ins().iconst(Type::F64, 1.0_f64.to_bits() as i64);
+        let cond = b.ins().icmp_imm(IntCC::Equal, p[0], 1);
+        let picked = b.ins().select(cond, p[3], else_val);
+        let f64_sum = b.ins().fadd(f64_one, f64_one);
+        let f64_sum_bits = b.ins().bitcast(Type::I64, f64_sum);
+        let mut acc = b.ins().iadd(picked, f64_sum_bits);
+        acc = b.ins().isub(acc, f64_sum_bits);
+        acc = b.ins().iadd(acc, else_val);
+        for v in keep {
+            let s = b.ins().iadd(acc, v);
+            acc = b.ins().isub(s, v);
+        }
+        b.ins().return_(&[acc]);
+        func
+    }
+
+    #[test]
+    fn float_put_clobbers_cached_gpr_spill() {
+        let target = Target::host();
+        let func = build_float_const_clobbers_spill_fn();
+        let code = compile(&func, target).expect("x64 float_const_spill compiles");
+        let mut mem = crate::Memory::default();
+        let addr = mem.write_patched(&code, &[]).expect("map code");
+        // SAFETY: `code` was compiled for SysV x86-64 `CallConv::Native` with `(i64; 6) -> i64`.
+        let run: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(addr) };
+        assert_eq!(run(0, 10, 20, 99, 5, 6), 60);
+        assert_eq!(run(1, 10, 20, 99, 5, 6), 129);
     }
 }
