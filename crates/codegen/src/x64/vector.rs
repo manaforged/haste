@@ -256,6 +256,7 @@ impl Emit<'_> {
                 self.asm.imul_imm(Reg::Rax, Reg::Rax, 0x0101_0101);
                 self.asm.movd_in(dst, Reg::Rax);
                 self.asm.sse_imm(&[0x66], &[0x0F, 0x70], dst.0, dst, 0);
+                self.clobber_reg(Reg::Rax);
             }
             Lane::I16 => {
                 self.asm.movd_in(dst, reg);
@@ -293,6 +294,7 @@ impl Emit<'_> {
         };
         self.asm.mov_imm(Reg::Rax, packed);
         self.splat_scalar(emit_lane, dst, Reg::Rax);
+        self.clobber_reg(Reg::Rax);
     }
 
     pub(super) fn vector_unary(
