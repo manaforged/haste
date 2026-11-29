@@ -654,10 +654,17 @@ impl Checker<'_, '_> {
         &mut self,
         s: &BorrowSource,
         (call_ty, call_owned, unwrap): (Ty, bool, bool),
-        (root, indirect, targets): (Option<u32>, bool, &[u32]),
+        (roots, targets): (&[(u32, bool)], &[u32]),
         state: &State,
     ) -> bool {
         let held_by_other = state_holds_other_target(targets, s.target, state);
+        let is_root = roots.iter().any(|&(r, _)| r == s.target);
+        let root_holds = roots.iter().any(|&(r, _)| {
+            state
+                .loans
+                .iter()
+                .any(|l| l.holder == Some(r) && l.target == s.target)
+        });
         if self.is_non_static_param(s.target) || self.is_closure_param(s.target) {
             if held_by_other {
                 return false;
@@ -680,22 +687,13 @@ impl Checker<'_, '_> {
                 return true;
             }
             return pointee.is_some_and(|p| {
-                (!unwrap
-                    && self.ty_is_borrow_free(p)
-                    && (call_owned
-                        || Some(s.target) == root
-                        || root.is_some_and(|r| {
-                            state
-                                .loans
-                                .iter()
-                                .any(|l| l.holder == Some(r) && l.target == s.target)
-                        })))
+                (!unwrap && self.ty_is_borrow_free(p) && (call_owned || is_root || root_holds))
                     || (((unwrap && !self.is_ref_ty(call_ty)) || call_owned)
                         && !self.ty_holds_non_dyn_borrow(p))
             }) || self.can_unwrap_inner_static_param(s, call_ty, false);
         }
         if checks::is_temp_target(s.target).is_some()
-            || (Some(s.target) == root
+            || (is_root
                 && (!self.is_ref_ty(call_ty) || self.ty_holds_borrow(self.local_ty(s.target))))
         {
             return true;
@@ -706,12 +704,14 @@ impl Checker<'_, '_> {
         {
             return true;
         }
-        root.filter(|_| indirect).is_some_and(|r| {
-            state
-                .loans
-                .iter()
-                .any(|l| l.holder == Some(r) && l.target == s.target)
-                && self.ty_holds_borrow(self.local_ty(s.target))
+        roots.iter().any(|&(r, indirect)| {
+            indirect
+                && state
+                    .loans
+                    .iter()
+                    .any(|l| l.holder == Some(r) && l.target == s.target)
+                && (self.ty_holds_borrow(self.local_ty(s.target))
+                    || (!unwrap && self.target_pointee_borrow_free(r)))
                 && !held_by_other
         })
     }

@@ -636,7 +636,7 @@ impl<'a> Checker<'_, 'a> {
         if unwrap && self.expr_is_any_downcast(recv, state) {
             return Vec::new();
         }
-        let (root, indirect) = self.copied_recv_root(call_expr, recv);
+        let (root, roots) = self.copied_recv_roots(call_expr, recv);
         let call_ty = self.expr_ty(call_expr);
         let call_owned = !self.ty_holds_non_dyn_borrow(call_ty);
         let static_field = unwrap
@@ -650,7 +650,7 @@ impl<'a> Checker<'_, 'a> {
                 || self.is_copied_container_target(
                     s,
                     (call_ty, call_owned, unwrap),
-                    (root, indirect, &targets),
+                    (&roots, &targets),
                     state,
                 )
             {
