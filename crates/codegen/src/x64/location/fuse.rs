@@ -142,10 +142,8 @@ struct Candidates {
 }
 
 fn collect_binary_candidate(
-    func: &Function,
-    plan: &mut Plan<Reg>,
+    plan: &Plan<Reg>,
     features: &Features,
-    info: &UseInfo,
     (b_idx, pos, res, ty): (usize, usize, Value, Type),
     (op, x, y): (Binary, Value, Value),
     cands: &mut Candidates,
@@ -154,7 +152,6 @@ fn collect_binary_candidate(
         return;
     }
     if op == Binary::Band && features.bmi1 && ty.is_small_int() {
-        idioms::try_elide_andn_bnot(func, plan, (&info.uses, &info.pos_of), (b_idx, pos), (x, y));
         if matches!(ty, Type::I32 | Type::I64) {
             cands.cand_bextr.push((b_idx, pos, res, Binary::Band, x, y));
             cands.cand_alu.push((b_idx, pos, res, Binary::Band, x, y));
@@ -242,15 +239,7 @@ fn collect_result_candidate(
             }
         }
         Op::Binary(op, x, y) => {
-            collect_binary_candidate(
-                func,
-                plan,
-                features,
-                info,
-                (b_idx, pos, res, ty),
-                (op, x, y),
-                cands,
-            );
+            collect_binary_candidate(plan, features, (b_idx, pos, res, ty), (op, x, y), cands);
         }
         Op::Icmp(IntCC::Equal | IntCC::NotEqual, lhs, rhs) if !plan.elided[res.index()] => {
             cands.cmp_tst.push((b_idx, pos, res, lhs, rhs));
@@ -350,7 +339,10 @@ pub(in super::super) fn fuse(
         (&mut tst_end, &mut skip_flags),
         cands.cand_adc,
     );
-    idioms::fuse_bextr(func, plan, (&info.uses, &info.pos_of), cands.cand_bextr);
+    idioms::fuse_bextr(func, plan, (&info.uses, &info.pos_of), &cands.cand_bextr);
+    if features.bmi1 {
+        idioms::fuse_andn(func, plan, (&info.uses, &info.pos_of), &cands.cand_bextr);
+    }
     idioms::apply_cand_sibs(
         func,
         plan,

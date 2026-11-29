@@ -484,7 +484,7 @@ fn slot_writes_covered(
     func: &Function,
     cfg: &Cfg,
     prov: &Provenance,
-    (block, inst): (Block, Inst),
+    (block, inst, cur_insts): (Block, Inst, &[Inst]),
     slot: StackSlot,
     entries: &[(i64, Type, Value)],
 ) -> bool {
@@ -507,7 +507,8 @@ fn slot_writes_covered(
         let in_cur = cur == block;
         let allowed_block = in_cur || pred == Some(cur);
         let mut past_inst = false;
-        for &other in &bdata.insts {
+        let insts = if in_cur { cur_insts } else { &bdata.insts };
+        for &other in insts {
             if !slot_op_sealed(func, prov, inst, other, slot) {
                 return false;
             }
@@ -522,7 +523,14 @@ fn slot_writes_covered(
                 }
                 Op::Store(v, a, off) => {
                     let l = prov.loc(a, i64::from(off), func.ty(v).bytes());
-                    (l.root == MemRoot::Slot(slot)).then_some((l.offset, l.size))
+                    if l.root == MemRoot::Slot(slot) {
+                        if l.base != MemBase::Slot(slot) {
+                            return false;
+                        }
+                        Some((l.offset, l.size))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -539,7 +547,7 @@ fn slot_writes_covered(
 /// Replaces a whole-slot `Move` into a fresh heap allocation with direct scalar stores for every initialized field of the slot, dropping copies of uninitialized padding.
 pub(super) fn try_scalarize_slot_move(
     func: &mut Function,
-    (cfg, prov, block, inst): (&Cfg, &Provenance, Block, Inst),
+    (cfg, prov, block, inst, cur_insts): (&Cfg, &Provenance, Block, Inst, &[Inst]),
     (dst, src, bytes): (Value, Value, u32),
     subst: &[Value],
     known: &mut KnownLoads,
@@ -554,7 +562,8 @@ pub(super) fn try_scalarize_slot_move(
     let MemRoot::Slot(slot) = src_loc.root else {
         return None;
     };
-    if src_loc.offset != 0
+    if src_loc.base != MemBase::Slot(slot)
+        || src_loc.offset != 0
         || func.slots[slot.index()].size != bytes
         || !matches!(dst_loc.root, MemRoot::UniqueHeap(_))
         || may_alias(dst_loc, src_loc, prov)
@@ -583,7 +592,7 @@ pub(super) fn try_scalarize_slot_move(
     {
         return None;
     }
-    if !slot_writes_covered(func, cfg, prov, (block, inst), slot, &entries) {
+    if !slot_writes_covered(func, cfg, prov, (block, inst, cur_insts), slot, &entries) {
         return None;
     }
     func.insts[inst.index()].op = Op::Trap;
@@ -596,4 +605,60 @@ pub(super) fn try_scalarize_slot_move(
         emitted.push((wloc, store));
     }
     Some(emitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Target;
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, ArgumentPurpose, CallConv, Function, Op, Signature, Type};
+
+    #[test]
+    fn scalarize_slot_move_keeps_move_after_same_block_sret_call() {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I32));
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = Function::new(sig);
+        let alloc_fn = {
+            let mut b = FunctionBuilder::new(&mut func);
+            let mut alloc_s = Signature::new(CallConv::Internal);
+            alloc_s.returns.push(AbiParam::new(Type::I64));
+            let alloc_sig = b.import_signature(alloc_s);
+            let mut fill_s = Signature::new(CallConv::Internal);
+            fill_s
+                .params
+                .push(AbiParam::special(Type::I64, ArgumentPurpose::StructReturn));
+            let fill_sig = b.import_signature(fill_s);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let alloc_fn = b.block_params(entry)[0];
+            let fill_fn = b.block_params(entry)[1];
+            let tail = b.block_params(entry)[2];
+            let alloc_call = b.ins().call_indirect(alloc_sig, alloc_fn, &[]);
+            let dst = b.inst_results(alloc_call)[0];
+            let slot = b.create_stack_slot(72, 8);
+            let src = b.ins().stack_addr(Type::I64, slot, 0);
+            b.ins().call_indirect(fill_sig, fill_fn, &[src]);
+            b.ins().stack_store(tail, slot, 64);
+            b.ins().stack_store(tail, slot, 68);
+            b.ins().move_value(dst, src, 72);
+            b.ins().return_(&[dst]);
+            alloc_fn
+        };
+        func.mark_fresh_alloc(alloc_fn);
+        let target = Target::host();
+        crate::loads::run(&mut func, true, &target);
+        let has_move = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(func.insts[i.index()].op, Op::Move(_, _, 72)));
+        assert!(
+            has_move,
+            "must keep Move after same-block sret call: {func}"
+        );
+    }
 }
