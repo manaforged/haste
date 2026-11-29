@@ -128,6 +128,9 @@ impl Checker<'_, '_> {
                 self.path_borrow_sources(expr, state, allow_mut_ref_reborrow)
             }
             Expr::Tuple(list) | Expr::Array(list) => {
+                if let Some(cached) = self.temp_sources.get(&expr) {
+                    return cached.clone();
+                }
                 let items: Vec<u32> = self.body.list(list).to_vec();
                 let mut out = Vec::new();
                 for id in items {
@@ -558,7 +561,10 @@ impl Checker<'_, '_> {
                 }
             }
             _ => {
-                if !mutable && self.is_ref_ty(self.expr_ty(expr)) {
+                if !mutable
+                    && self.is_ref_ty(self.expr_ty(expr))
+                    && !self.has_overloaded_deref(expr)
+                {
                     return clamp_mut(
                         self.expr_borrow_sources_inner(expr, state, true, extend_depth),
                         mutable,
@@ -583,7 +589,12 @@ impl Checker<'_, '_> {
                         deref_base.unwrap_or(expr)
                     };
                     for s in clamp_mut(
-                        self.expr_borrow_sources_inner(src_expr, state, true, extend_depth),
+                        self.expr_borrow_sources_inner(
+                            src_expr,
+                            state,
+                            src_expr != expr,
+                            extend_depth,
+                        ),
                         mutable,
                     ) {
                         if !out.contains(&s) {

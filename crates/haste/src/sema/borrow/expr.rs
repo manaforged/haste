@@ -653,6 +653,7 @@ impl Checker<'_, '_> {
             depth,
         )?;
         self.check_static_struct_fields(expr, &val_ids, state)?;
+        self.check_self_struct_in_closure(expr, &val_ids, state)?;
         if let Some(b) = base {
             self.check_fru_base(expr, fields, b, state, outer_live, depth)?;
         }

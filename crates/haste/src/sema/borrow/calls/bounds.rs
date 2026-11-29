@@ -1,8 +1,13 @@
 use crate::body::sig::{GenericKind, SelfKind, Signature};
-use crate::body::{Args, Body, Bound, ExprId, Ty as AstTy, TyId};
+use crate::body::{Args, Body, Bound, Expr, ExprId, Ty as AstTy, TyId};
 use crate::names::ItemRef;
 use crate::outline::source::Source;
 use crate::sema::ty::{Kind, Ty};
+use anyhow::Result;
+use rustc_hash::FxHashSet;
+
+use super::super::Checker;
+use super::super::propagate::BorrowSource;
 
 use super::lifetimes::{
     Lifetimes, collect_ty_lifetimes, lifetime_outlives_in_headers, pred_matches_name,
@@ -550,4 +555,221 @@ pub(in super::super) fn callable_param_inputs(
         }
     });
     inputs_out
+}
+
+pub(in super::super) fn collect_implied_static_type_params(
+    cx: &mut crate::sema::Context<'_>,
+    item: ItemRef,
+    sig: &Signature,
+    src: &crate::outline::source::Source,
+    all_params: &[(u16, String)],
+    out: &mut Vec<u16>,
+    sig_names: &mut Vec<String>,
+) {
+    if all_params.is_empty() {
+        return;
+    }
+    let mut implied = FxHashSet::default();
+    let mut roots: Vec<TyId> = sig.params.iter().map(|&(_, ty)| ty).collect();
+    if let Some((crate::body::sig::SelfKind::Typed(ty), _)) = sig.receiver {
+        roots.push(ty);
+    }
+    for root in roots {
+        walk_implied_static_ty(cx, item, &sig.body, src, root, &mut implied);
+    }
+    for (idx, name) in all_params {
+        if implied.contains(name.as_str()) && !out.contains(idx) {
+            out.push(*idx);
+            sig_names.push(name.clone());
+        }
+    }
+}
+
+fn walk_implied_static_ty(
+    cx: &mut crate::sema::Context<'_>,
+    item: ItemRef,
+    body: &crate::body::Body,
+    src: &crate::outline::source::Source,
+    ty: TyId,
+    implied: &mut FxHashSet<String>,
+) {
+    match *body.ty(ty) {
+        AstTy::Ref { ty: inner, .. }
+        | AstTy::Ptr { ty: inner, .. }
+        | AstTy::Slice(inner)
+        | AstTy::Array(inner, _)
+        | AstTy::Paren(inner) => {
+            walk_implied_static_ty(cx, item, body, src, inner, implied);
+        }
+        AstTy::Tuple(list) => {
+            for &id in body.list(list) {
+                walk_implied_static_ty(cx, item, body, src, TyId(id), implied);
+            }
+        }
+        AstTy::Path(pid) => {
+            let path = body.path(pid);
+            let segs = body.list(path.segments);
+            if let Some(&last_id) = segs.last() {
+                let seg = body.segments[last_id as usize];
+                if let Some(Args::Angle(args)) = seg.args {
+                    let non_lt_args: Vec<crate::body::GenericArg> = body
+                        .list(args)
+                        .iter()
+                        .map(|&a| body.args[a as usize])
+                        .filter(|a| {
+                            matches!(
+                                a,
+                                crate::body::GenericArg::Ty(_) | crate::body::GenericArg::Const(_)
+                            )
+                        })
+                        .collect();
+                    if !non_lt_args.is_empty()
+                        && let Some(adt_item) = super::super::checks::resolve_ast_type_path(
+                            cx,
+                            Some(item),
+                            body,
+                            src,
+                            pid,
+                        )
+                        && let Ok(def) = cx.adt_def(adt_item)
+                    {
+                        let adt_src = &cx.file(adt_item).source;
+                        let non_lt_params = def
+                            .generics
+                            .params
+                            .iter()
+                            .filter(|g| g.kind != GenericKind::Lifetime);
+                        for (g, arg) in non_lt_params.zip(&non_lt_args) {
+                            let (GenericKind::Type, crate::body::GenericArg::Ty(arg_ty)) =
+                                (g.kind, *arg)
+                            else {
+                                continue;
+                            };
+                            let has_static = def.body.list(g.bounds).iter().any(|&b| {
+                                matches!(
+                                    def.body.bounds[b as usize],
+                                    crate::body::Bound::Lifetime(lt) if adt_src.text(lt) == "'static"
+                                )
+                            });
+                            if has_static && let AstTy::Path(ap) = *body.ty(arg_ty) {
+                                let asegs = body.list(body.path(ap).segments);
+                                if body.path(ap).qself.is_none() && asegs.len() == 1 {
+                                    implied.insert(
+                                        src.text(body.segments[asegs[0] as usize].name).to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for arg in non_lt_args {
+                        if let crate::body::GenericArg::Ty(arg_ty) = arg {
+                            walk_implied_static_ty(cx, item, body, src, arg_ty, implied);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Checker<'_, '_> {
+    fn check_tuple_elem_lts(
+        &mut self,
+        sig: &crate::body::sig::Signature,
+        site: ExprId,
+        ty: TyId,
+        sources: &[BorrowSource],
+    ) -> Result<()> {
+        let mut elem_lts = Lifetimes::default();
+        collect_ty_lifetimes(&sig.body, self.src, ty, &mut elem_lts);
+        if elem_lts.named.is_empty() {
+            return Ok(());
+        }
+        for src in sources {
+            self.check_return_named_lt_against(site, src, &elem_lts.named, None)?;
+        }
+        Ok(())
+    }
+
+    fn check_tuple_sources_lts(
+        &mut self,
+        sig: &crate::body::sig::Signature,
+        site: ExprId,
+        ty: TyId,
+        ts: &super::super::propagate::TupleSources,
+    ) -> Result<()> {
+        match (sig.body.ty(ty), ts) {
+            (AstTy::Tuple(ret_elems), super::super::propagate::TupleSources::Tuple(elems)) => {
+                let ret_ids: Vec<TyId> = sig
+                    .body
+                    .list(*ret_elems)
+                    .iter()
+                    .copied()
+                    .map(TyId)
+                    .collect();
+                if elems.len() == ret_ids.len() {
+                    for (elem_ts, &t_id) in elems.iter().zip(&ret_ids) {
+                        self.check_tuple_sources_lts(sig, site, t_id, elem_ts)?;
+                    }
+                }
+                Ok(())
+            }
+            (_, super::super::propagate::TupleSources::Leaf { sources, .. }) => {
+                self.check_tuple_elem_lts(sig, site, ty, sources)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(in super::super) fn check_return_tuple_named_lt(
+        &mut self,
+        expr: ExprId,
+        state: &super::super::State,
+    ) -> Result<()> {
+        if self.closure_depth != 0 || self.ret_named_lts.is_empty() {
+            return Ok(());
+        }
+        let Ok(sig) = self.cx.signature(self.item) else {
+            return Ok(());
+        };
+        let Some(ret_ast) = sig.ret else {
+            return Ok(());
+        };
+        let AstTy::Tuple(ret_elems) = *sig.body.ty(ret_ast) else {
+            return Ok(());
+        };
+        let expr = self.return_diag_site(expr);
+        if let Expr::If(_, then, otherwise) = *self.body.expr(expr) {
+            self.check_return_tuple_named_lt(then, state)?;
+            if let Some(alt) = otherwise {
+                self.check_return_tuple_named_lt(alt, state)?;
+            }
+            return Ok(());
+        }
+        if let Expr::Match(_, arms) = *self.body.expr(expr) {
+            for id in self.body.list(arms).to_vec() {
+                self.check_return_tuple_named_lt(self.body.arms[id as usize].body, state)?;
+            }
+            return Ok(());
+        }
+        let ret_ids: Vec<TyId> = sig.body.list(ret_elems).iter().copied().map(TyId).collect();
+        if let Expr::Tuple(expr_elems) = *self.body.expr(expr) {
+            let expr_ids = self.body.list(expr_elems).to_vec();
+            if expr_ids.len() == ret_ids.len() {
+                for (&e_id, &t_id) in expr_ids.iter().zip(&ret_ids) {
+                    let elem_expr = ExprId(e_id);
+                    let sources = self.expr_borrow_sources(elem_expr, state);
+                    self.check_tuple_elem_lts(&sig, elem_expr, t_id, &sources)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(local) = self.expr_plain_local(expr)
+            && let Some(ts) = state.tuple_elem_sources.get(&local).cloned()
+        {
+            self.check_tuple_sources_lts(&sig, expr, ret_ast, &ts)?;
+        }
+        Ok(())
+    }
 }

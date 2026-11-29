@@ -1,6 +1,6 @@
 mod arg_refs;
 pub(super) mod bounds;
-mod bounds_static;
+pub(super) mod bounds_static;
 mod closure;
 pub(super) mod lifetimes;
 pub(super) mod return_lt;
@@ -362,8 +362,9 @@ impl Checker<'_, '_> {
             } else {
                 Vec::new()
             };
-        if self.ty_holds_borrow(self.expr_ty(expr)) {
-            self.collect_live_expr(receiver, &mut arg_live);
+        let expr_ty = self.expr_ty(expr);
+        if self.ty_holds_borrow(expr_ty) || self.ty_has_non_static_param(expr_ty) {
+            self.collect_live_recv_sources(receiver, state, &mut arg_live);
         }
         super::prune_dead_loans(state, &arg_live);
         let call_res = self.typed.res.get(&expr).copied();
@@ -465,18 +466,14 @@ impl Checker<'_, '_> {
         outer_live: &HashSet<u32>,
         depth: u32,
     ) -> Result<()> {
-        self.check_arg_list_sources(
-            arg_ids,
-            &ArgListCtx {
-                param_refs,
-                arg_tys,
-                ..ArgListCtx::default()
-            },
-            state,
-            outer_live,
-            depth,
-        )
-        .map(|_| ())
+        let e = self.current_expr;
+        let ctx = ArgListCtx {
+            param_refs,
+            arg_tys,
+            ..ArgListCtx::default()
+        };
+        self.check_arg_list_sources(arg_ids, &ctx, state, outer_live, depth)
+            .map(|srcs| self.cache_list_sources(e, srcs, state))
     }
 
     pub(super) fn check_arg_list_expected_tys(
@@ -488,19 +485,15 @@ impl Checker<'_, '_> {
         outer_live: &HashSet<u32>,
         depth: u32,
     ) -> Result<()> {
-        self.check_arg_list_sources(
-            arg_ids,
-            &ArgListCtx {
-                param_refs: Some(param_refs),
-                arg_tys: Some(arg_tys),
-                expected_from_arg_tys: true,
-                ..ArgListCtx::default()
-            },
-            state,
-            outer_live,
-            depth,
-        )
-        .map(|_| ())
+        let e = self.current_expr;
+        let ctx = ArgListCtx {
+            param_refs: Some(param_refs),
+            arg_tys: Some(arg_tys),
+            expected_from_arg_tys: true,
+            ..ArgListCtx::default()
+        };
+        self.check_arg_list_sources(arg_ids, &ctx, state, outer_live, depth)
+            .map(|srcs| self.cache_list_sources(e, srcs, state))
     }
 
     fn check_call_arg(
@@ -728,7 +721,11 @@ impl Checker<'_, '_> {
                 if state.diverged {
                     break;
                 }
-                let mut sources = self.expr_borrow_sources(arg, state);
+                let mut sources = if ctx.call_expr.is_none() {
+                    self.expr_borrow_sources_let(arg, state)
+                } else {
+                    self.expr_borrow_sources(arg, state)
+                };
                 if shared_reborrow {
                     sources
                         .iter_mut()

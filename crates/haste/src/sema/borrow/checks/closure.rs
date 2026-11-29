@@ -168,6 +168,7 @@ impl Checker<'_, '_> {
         state: &State,
     ) -> Result<()> {
         self.check_callee_bound_contra(callee, arg_ids)?;
+        self.check_call_adt_static_lt_bound(callee, arg_ids, state)?;
         let Some(bounds) = self.callee_param_bounds(callee) else {
             return Ok(());
         };

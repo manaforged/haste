@@ -188,8 +188,10 @@ pub(super) fn compute_static_type_params(
             }
         }
     }
+    let mut all_params: Vec<(u16, String)> = Vec::new();
     for g in crate::sema::infer::scope::type_params(&sig.generics) {
         let name = src.text(g.name);
+        all_params.push((idx, name.to_owned()));
         if param_bounds_static(
             cx,
             (item, &sig.body, src),
@@ -202,6 +204,15 @@ pub(super) fn compute_static_type_params(
         }
         idx += 1;
     }
+    super::calls::bounds::collect_implied_static_type_params(
+        cx,
+        item,
+        sig,
+        src,
+        &all_params,
+        &mut out,
+        &mut sig_names,
+    );
     (out, sig_names)
 }
 

@@ -151,7 +151,7 @@ impl Checker<'_, '_> {
                     })
                     .collect(),
             };
-            if target.init.is_none() && !ctx.is_param && (!ctx.behind_ref || sources.is_empty()) {
+            if target.init.is_none() && !ctx.is_param && !ctx.behind_ref {
                 sources.push(BorrowSource {
                     target: super::super::checks::temp_target_for(ctx.scope_depth),
                     steps: Vec::new(),

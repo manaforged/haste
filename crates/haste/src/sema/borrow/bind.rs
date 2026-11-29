@@ -304,6 +304,10 @@ impl Checker<'_, '_> {
                 }
                 srcs
             }
+        } else if let Some(inner_e) = inner_init
+            && self.root_place(inner_e).is_none()
+        {
+            self.place_borrow_sources(inner_e, mutable, state, self.let_extend_depth)
         } else {
             Vec::new()
         };
@@ -329,7 +333,11 @@ impl Checker<'_, '_> {
         }
         ctx.behind_ref = true;
         let inner_target = PatTarget {
-            init: inner_init,
+            init: if next_place.is_some() {
+                inner_init
+            } else {
+                None
+            },
             scrut_place: next_place.as_ref(),
             pat_steps: &next_steps,
             fallback_sources: &next_fallback,

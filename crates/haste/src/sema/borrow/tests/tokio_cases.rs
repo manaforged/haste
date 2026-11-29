@@ -574,3 +574,98 @@ fn type_macro_via_body_local_use_and_body_mod_glob_reexport() {
         .expect("body-local type macro and body-local mod glob re-export must type-check");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ui_soundness_polish_cases() {
+    use super::soundness_p0::{
+        MIN_CORE_TRAITS, find_app_item, load_borrow_fixture, run_borrow_on_item,
+    };
+    let app_src = concat!(
+        "pub struct Phantom<T>(*const T);\n",
+        "pub struct Bounded<'b: 'static>(Phantom<&'b ()>);\n",
+        "pub fn hr<F: Fn(&()) -> Bounded<'_>>(f: F) -> F { f }\n",
+        "pub fn bad_hrtb_static<'a>(x: &'a ()) {\n",
+        "    let f = hr(|_v| Bounded(Phantom(0 as *const _)));\n",
+        "    let _ = f(x);\n",
+        "}\n",
+        "pub struct Brand<'b> { pub lt: &'b mut &'b mut () }\n",
+        "impl Brand<'_> {\n",
+        "    pub fn with<R, F: FnOnce(Brand<'_>) -> R>(_f: F) -> R { loop {} }\n",
+        "}\n",
+        "pub struct Builder<'b> { pub brand: &'b mut &'b mut () }\n",
+        "impl Builder<'_> {\n",
+        "    pub fn bad_self_escape(f: fn(Builder<'_>)) {\n",
+        "        Brand::with(|b: Brand<'_>| f(Self { brand: b.lt }))\n",
+        "    }\n",
+        "}\n",
+        "pub fn bad_loop_backedge() {\n",
+        "    let mut acc: &u32 = &0;\n",
+        "    let mut i = 0u32;\n",
+        "    while i < 2 {\n",
+        "        let local = i;\n",
+        "        let _ = *acc;\n",
+        "        acc = &local;\n",
+        "        i = i + 1;\n",
+        "    }\n",
+        "}\n",
+        "pub struct Regs<R: 'static>(Phantom<R>);\n",
+        "pub fn need_static<R: 'static>(_r: &Regs<R>) {}\n",
+        "pub fn ok_implied_static<R>(r: &Regs<R>) {\n",
+        "    need_static(r);\n",
+        "}\n",
+        "pub fn ok_ref_tuple_closure<'a>(pair: &'a (u32, u32)) -> &'a u32 {\n",
+        "    let f = |(_, op): &'a (u32, u32)| op;\n",
+        "    f(pair)\n",
+        "}\n",
+    );
+    let core_src = format!(
+        "{MIN_CORE_TRAITS}\n{}",
+        concat!(
+            "#[lang = \"fn_once\"]\n",
+            "pub trait FnOnce<Args> { type Output; extern \"rust-call\" fn call_once(self, args: Args) -> Self::Output; }\n",
+            "#[lang = \"fn_mut\"]\n",
+            "pub trait FnMut<Args>: FnOnce<Args> { extern \"rust-call\" fn call_mut(&mut self, args: Args) -> Self::Output; }\n",
+            "#[lang = \"fn\"]\n",
+            "pub trait Fn<Args>: FnMut<Args> { extern \"rust-call\" fn call(&self, args: Args) -> Self::Output; }\n",
+        ),
+    );
+    let (dir, outline, names) =
+        load_borrow_fixture("ui_soundness_polish", "2021", &core_src, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    let e1 = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_hrtb_static"),
+        Substs::EMPTY,
+    )
+    .expect_err("Bounded<'b: 'static> via HRTB call must reject non-'static arg");
+    assert!(e1.to_string().contains("error[borrow]"), "got: {e1}");
+    let e2 = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_self_escape"),
+        Substs::EMPTY,
+    )
+    .expect_err("Self struct in closure must reject closure-param lifetime");
+    assert!(e2.to_string().contains("error[borrow]"), "got: {e2}");
+    let e3 = run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "bad_loop_backedge"),
+        Substs::EMPTY,
+    )
+    .expect_err("loop-local borrow stored into loop-live outer var must reject");
+    assert!(e3.to_string().contains("error[borrow]"), "got: {e3}");
+    let r_param = cx.types.intern(crate::sema::ty::Kind::Param(0));
+    let r_substs = cx.types.intern_substs(&[r_param]);
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_implied_static"),
+        r_substs,
+    )
+    .expect("implied 'static bound from Regs<R> param must satisfy R: 'static");
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_ref_tuple_closure"),
+        Substs::EMPTY,
+    )
+    .expect("ref-tuple destructuring in closure param must not inject temp loan");
+    let _ = std::fs::remove_dir_all(&dir);
+}

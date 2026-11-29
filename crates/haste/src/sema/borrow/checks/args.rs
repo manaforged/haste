@@ -78,7 +78,14 @@ impl Checker<'_, '_> {
                 }
                 let mut is_fresh_ref = false;
                 let mut param_ty_info: Option<(ItemRef, TyId)> = None;
-                let mut arg_keep_env = keep_env;
+                let consumes_iter =
+                    sig.zip(fn_item)
+                        .zip(param_ty_opt)
+                        .is_some_and(|((s, item), pt)| {
+                            self.param_consumes_iter(s, item, pt, &self_lts)
+                        });
+                let mut arg_keep_env = keep_env
+                    || (ae_ty != Ty::NONE && !self.ty_holds_closure(ae_ty) && !consumes_iter);
                 if let Some(s) = sig
                     && let Some(item) = fn_item
                     && let Some(param_ty) = param_ty_opt
@@ -99,7 +106,7 @@ impl Checker<'_, '_> {
                     }
                     param_ty_info = Some((item, param_ty));
                 }
-                let arg_sources = if let Some((item, param_ty)) = param_ty_info
+                let mut arg_sources = if let Some((item, param_ty)) = param_ty_info
                     && let Some(s) = sig
                     && let Some(filtered) =
                         self.matching_adt_arg_sources(expr, ae, s, item, param_ty, &self_lts, state)
@@ -109,6 +116,9 @@ impl Checker<'_, '_> {
                     let pre = pre_arg_sources.get(idx).filter(|_| use_pre);
                     self.fallback_arg_sources(expr, ae, is_fresh_ref, pre, state)
                 };
+                if !arg_keep_env {
+                    arg_sources.retain(|s| !s.env_only);
+                }
                 for s in self.unwrap_collection_arg_sources(ae, ae_ty, recv_ty, arg_sources, state)
                 {
                     if !s.env_only || arg_keep_env {
@@ -253,6 +263,58 @@ impl Checker<'_, '_> {
             || (!fresh_ref && ty_shares_name(&s.body, sig_src, param_ty, &self_lts.names))
             || self.generic_param_ties_to_self(s, sig_src, &p_lts, self_lts);
         (fresh_ref, bounds_keep_env, shares_self)
+    }
+
+    fn param_consumes_iter(
+        &self,
+        s: &Signature,
+        item: ItemRef,
+        param_ty: TyId,
+        self_lts: &Lifetimes<'_>,
+    ) -> bool {
+        let (sig_src, _) = self.cx.item(item);
+        let bound_is_iter = |b_id: u32| -> bool {
+            let Bound::Trait { path, .. } = s.body.bounds[b_id as usize] else {
+                return false;
+            };
+            s.body
+                .list(s.body.path(path).segments)
+                .last()
+                .is_some_and(|&seg| {
+                    matches!(
+                        sig_src.text(s.body.segments[seg as usize].name),
+                        "IntoIterator" | "Iterator"
+                    )
+                })
+        };
+        match *s.body.ty(param_ty) {
+            AstTy::ImplTrait(_, bounds) => s.body.list(bounds).iter().copied().any(bound_is_iter),
+            AstTy::Path(pid) => {
+                let segs = s.body.list(s.body.path(pid).segments);
+                if s.body.path(pid).qself.is_some() || segs.len() != 1 {
+                    return false;
+                }
+                let name = sig_src.text(s.body.segments[segs[0] as usize].name);
+                if self_lts.names.contains(&name) {
+                    return false;
+                }
+                s.generics.iter().any(|g| {
+                    g.kind == GenericKind::Type
+                        && sig_src.text(g.name) == name
+                        && s.body.list(g.bounds).iter().copied().any(bound_is_iter)
+                }) || s.predicates.iter().any(|pred| {
+                    pred.ty.is_some_and(|t| {
+                        matches!(*s.body.ty(t), AstTy::Path(tp) if {
+                            let psegs = s.body.list(s.body.path(tp).segments);
+                            s.body.path(tp).qself.is_none()
+                                && psegs.len() == 1
+                                && sig_src.text(s.body.segments[psegs[0] as usize].name) == name
+                        })
+                    }) && s.body.list(pred.bounds).iter().copied().any(bound_is_iter)
+                })
+            }
+            _ => false,
+        }
     }
 
     fn fallback_arg_sources(

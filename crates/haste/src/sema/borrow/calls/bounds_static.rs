@@ -380,4 +380,336 @@ impl super::super::Checker<'_, '_> {
         }
         Ok(())
     }
+
+    pub(in super::super) fn check_self_struct_in_closure(
+        &mut self,
+        expr: ExprId,
+        val_ids: &[u32],
+        state: &super::super::State,
+    ) -> Result<()> {
+        if self.closure_depth == 0 {
+            return Ok(());
+        }
+        let crate::body::Expr::Struct { path, .. } = *self.body.expr(expr) else {
+            return Ok(());
+        };
+        let p = self.body.path(path);
+        let segs = self.body.list(p.segments);
+        if p.qself.is_some()
+            || segs.len() != 1
+            || self.src.text(self.body.segments[segs[0] as usize].name) != "Self"
+        {
+            return Ok(());
+        }
+        let Some(impl_ref) = self.cx.owner_impl(self.item) else {
+            return Ok(());
+        };
+        let Ok(hdr) = self.cx.impl_header(impl_ref) else {
+            return Ok(());
+        };
+        let impl_src = &self.cx.impl_file(impl_ref).source;
+        let mut self_lts = Lifetimes::default();
+        collect_ty_lifetimes(&hdr.body, impl_src, hdr.self_ty, &mut self_lts);
+        if !self_lts.has_elided && self_lts.named.is_empty() {
+            return Ok(());
+        }
+        for &val_id in val_ids {
+            let val = ExprId(val_id);
+            let sources = self.expr_borrow_sources(val, state);
+            for src in sources {
+                let is_unmapped_closure_param = self.is_closure_param(src.target)
+                    && !self.closure_param_origins.contains_key(&src.target)
+                    && self
+                        .param_lts
+                        .named_lts
+                        .get(src.target as usize)
+                        .is_none_or(Vec::is_empty);
+                let is_closure_local = !self.is_closure_param(src.target)
+                    && !self.from_caller(src.target, src.through_ref)
+                    && self
+                        .scope_depth
+                        .get(src.target as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        >= self.closure_depth;
+                if is_unmapped_closure_param || is_closure_local {
+                    return Err(self.borrow_err(
+                        Some(val),
+                        "lifetime may not live long enough: borrowed data escapes outside of closure",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn check_call_adt_static_lt_bound(
+        &mut self,
+        callee: ExprId,
+        arg_ids: &[u32],
+        state: &super::super::State,
+    ) -> Result<()> {
+        let Some(call_expr) = self.current_expr else {
+            return Ok(());
+        };
+        let Kind::Adt(adt_item, _) = *self.cx.types.kind(self.expr_ty(call_expr)) else {
+            return Ok(());
+        };
+        let Some((static_idx, total_lts)) = self.adt_static_lt_positions(adt_item) else {
+            return Ok(());
+        };
+        let tied = self.callee_inputs_tied_to_ret(callee, arg_ids.len(), &static_idx, total_lts);
+        for idx in tied {
+            if let Some(&arg_id) = arg_ids.get(idx) {
+                self.check_static_arg(ExprId(arg_id), state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn adt_static_lt_positions(&mut self, adt_item: ItemRef) -> Option<(Vec<usize>, usize)> {
+        let def = self.cx.adt_def(adt_item).ok()?;
+        let src = &self.cx.file(adt_item).source;
+        let lt_params: Vec<_> = def
+            .generics
+            .params
+            .iter()
+            .filter(|g| g.kind == GenericKind::Lifetime)
+            .collect();
+        let mut static_idx = Vec::new();
+        for (i, g) in lt_params.iter().enumerate() {
+            let name = src.text(g.name);
+            let on_param = def.body.list(g.bounds).iter().any(|&b| {
+                matches!(
+                    def.body.bounds[b as usize],
+                    crate::body::Bound::Lifetime(lt) if src.text(lt) == "'static"
+                )
+            });
+            let on_pred = def.generics.predicates.iter().any(|pred| {
+                pred.lifetime.is_some_and(|lt| src.text(lt) == name)
+                    && def.body.list(pred.bounds).iter().any(|&b| {
+                        matches!(
+                            def.body.bounds[b as usize],
+                            crate::body::Bound::Lifetime(lt) if src.text(lt) == "'static"
+                        )
+                    })
+            });
+            if on_param || on_pred {
+                static_idx.push(i);
+            }
+        }
+        (!static_idx.is_empty()).then_some((static_idx, lt_params.len()))
+    }
+
+    fn callee_inputs_tied_to_ret(
+        &mut self,
+        callee: ExprId,
+        nargs: usize,
+        static_idx: &[usize],
+        total_lts: usize,
+    ) -> Vec<usize> {
+        let cur = self.unwrap_parens(callee);
+        if let Some(Res::Fn(fn_item, _)) = self.typed.res.get(&cur).copied()
+            && let Ok(sig) = self.cx.signature(fn_item)
+            && let Some(ret_ty) = sig.ret
+        {
+            let sig_src = self.cx.item(fn_item).0;
+            return inputs_sharing_ret_lt(&sig, sig_src, ret_ty, nargs, static_idx, total_lts);
+        }
+        let Some(local) = self.expr_plain_local(cur) else {
+            return Vec::new();
+        };
+        let Some(init) = self.find_local_let_init(local) else {
+            return Vec::new();
+        };
+        let init = self.unwrap_parens(init);
+        let crate::body::Expr::Call(init_callee, _) = *self.body.expr(init) else {
+            return Vec::new();
+        };
+        let init_callee = self.unwrap_parens(init_callee);
+        let Some(Res::Fn(hr_item, _)) = self.typed.res.get(&init_callee).copied() else {
+            return Vec::new();
+        };
+        let Ok(sig) = self.cx.signature(hr_item) else {
+            return Vec::new();
+        };
+        let Some(ret_ty) = sig.ret else {
+            return Vec::new();
+        };
+        let sig_src = self.cx.item(hr_item).0;
+        let AstTy::Path(ret_path) = *sig.body.ty(ret_ty) else {
+            return Vec::new();
+        };
+        let ret_segs = sig.body.list(sig.body.path(ret_path).segments);
+        if ret_segs.len() != 1 {
+            return Vec::new();
+        }
+        let param_name = sig_src.text(sig.body.segments[ret_segs[0] as usize].name);
+        fn_bound_inputs_sharing_ret_lt(&sig, sig_src, param_name, nargs, static_idx, total_lts)
+    }
+
+    pub(in super::super) fn collect_live_recv_sources(
+        &mut self,
+        receiver: ExprId,
+        state: &super::super::State,
+        live: &mut HashSet<u32>,
+    ) {
+        self.collect_live_expr(receiver, live);
+        for s in self.expr_borrow_sources(receiver, state) {
+            live.insert(s.target);
+        }
+    }
+
+    pub(in super::super) fn cache_list_sources(
+        &mut self,
+        list_expr: Option<ExprId>,
+        srcs: Vec<Vec<super::super::propagate::BorrowSource>>,
+        state: &super::super::State,
+    ) {
+        if !state.diverged
+            && self.const_depth == 0
+            && let Some(e) = list_expr
+            && matches!(
+                *self.body.expr(e),
+                crate::body::Expr::Tuple(_) | crate::body::Expr::Array(_)
+            )
+        {
+            let flat = super::super::propagate::dedup_sources(srcs.into_iter().flatten().collect());
+            self.temp_sources.insert(e, flat);
+        }
+    }
+
+    fn find_local_let_init(&self, local: u32) -> Option<ExprId> {
+        for stmt in &self.body.stmts {
+            if let crate::body::Stmt::Let {
+                pat, init: Some(e), ..
+            } = *stmt
+                && self.typed.binds.get(&pat) == Some(&local)
+            {
+                return Some(e);
+            }
+        }
+        None
+    }
+}
+
+fn collect_static_ret_lts<'a>(
+    body: &crate::body::Body,
+    src: &'a crate::outline::source::Source,
+    ret_ty: TyId,
+    static_idx: &[usize],
+    total_lts: usize,
+) -> Lifetimes<'a> {
+    let mut ret_lts = Lifetimes::default();
+    if let AstTy::Path(pid) = *body.ty(ret_ty)
+        && let Some(&last_id) = body.list(body.path(pid).segments).last()
+        && let Some(Args::Angle(args)) = body.segments[last_id as usize].args
+    {
+        let lt_args: Vec<&'a str> = body
+            .list(args)
+            .iter()
+            .filter_map(|&a| match body.args[a as usize] {
+                crate::body::GenericArg::Lifetime(lt) => Some(src.text(lt)),
+                _ => None,
+            })
+            .collect();
+        if lt_args.len() == total_lts {
+            for &i in static_idx {
+                let lt = lt_args[i];
+                if lt == "'_" {
+                    ret_lts.has_elided = true;
+                } else if lt != "'static" {
+                    ret_lts.named.push(lt);
+                }
+            }
+            return ret_lts;
+        }
+    }
+    if static_idx.len() == total_lts {
+        collect_ty_lifetimes(body, src, ret_ty, &mut ret_lts);
+    }
+    ret_lts
+}
+
+fn inputs_sharing_ret_lt(
+    sig: &Signature,
+    src: &crate::outline::source::Source,
+    ret_ty: TyId,
+    nargs: usize,
+    static_idx: &[usize],
+    total_lts: usize,
+) -> Vec<usize> {
+    let ret_lts = collect_static_ret_lts(&sig.body, src, ret_ty, static_idx, total_lts);
+    let mut out = Vec::new();
+    for (idx, &(_, pt)) in sig.params.iter().take(nargs).enumerate() {
+        let mut p_lts = Lifetimes::default();
+        collect_ty_lifetimes(&sig.body, src, pt, &mut p_lts);
+        if (ret_lts.has_elided && (p_lts.has_elided || !p_lts.named.is_empty()))
+            || ret_lts.named.iter().any(|n| p_lts.named.contains(n))
+        {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn fn_bound_inputs_sharing_ret_lt(
+    sig: &Signature,
+    src: &crate::outline::source::Source,
+    param_name: &str,
+    nargs: usize,
+    static_idx: &[usize],
+    total_lts: usize,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut check_bound = |b_id: u32| {
+        let crate::body::Bound::Trait { path, .. } = sig.body.bounds[b_id as usize] else {
+            return;
+        };
+        let Some(&last_seg) = sig.body.list(sig.body.path(path).segments).last() else {
+            return;
+        };
+        let seg = sig.body.segments[last_seg as usize];
+        let name = src.text(seg.name);
+        if !matches!(name, "Fn" | "FnMut" | "FnOnce") {
+            return;
+        }
+        let Some(crate::body::Args::Paren { inputs, output }) = seg.args else {
+            return;
+        };
+        let Some(ret_ty) = output else {
+            return;
+        };
+        let ret_lts = collect_static_ret_lts(&sig.body, src, ret_ty, static_idx, total_lts);
+        for (idx, &in_ty) in sig.body.list(inputs).iter().take(nargs).enumerate() {
+            let mut p_lts = Lifetimes::default();
+            collect_ty_lifetimes(&sig.body, src, TyId(in_ty), &mut p_lts);
+            if ((ret_lts.has_elided && (p_lts.has_elided || !p_lts.named.is_empty()))
+                || ret_lts.named.iter().any(|n| p_lts.named.contains(n)))
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+    };
+    for g in &sig.generics {
+        if g.kind == GenericKind::Type && src.text(g.name) == param_name {
+            for &b in sig.body.list(g.bounds) {
+                check_bound(b);
+            }
+        }
+    }
+    for pred in &sig.predicates {
+        if let Some(ty) = pred.ty
+            && let AstTy::Path(tp) = *sig.body.ty(ty)
+        {
+            let segs = sig.body.list(sig.body.path(tp).segments);
+            if segs.len() == 1 && src.text(sig.body.segments[segs[0] as usize].name) == param_name {
+                for &b in sig.body.list(pred.bounds) {
+                    check_bound(b);
+                }
+            }
+        }
+    }
+    out
 }
