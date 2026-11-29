@@ -624,24 +624,49 @@ impl Checker<'_, '_> {
         recv_sources
     }
 
-    pub(super) fn copied_recv_root(
+    pub(super) fn copied_recv_roots(
         &mut self,
         call_expr: ExprId,
         recv: ExprId,
-    ) -> (Option<u32>, bool) {
+    ) -> (Option<u32>, Vec<(u32, bool)>) {
         let peel_ref = !self.is_ref_ty(self.expr_ty(call_expr));
+        let mut roots = Vec::new();
+        let primary = self.collect_copied_recv_roots(recv, peel_ref, &mut roots);
+        (primary, roots)
+    }
+
+    fn collect_copied_recv_roots(
+        &mut self,
+        recv: ExprId,
+        peel_ref: bool,
+        out: &mut Vec<(u32, bool)>,
+    ) -> Option<u32> {
         let mut cur = recv;
         loop {
             match *self.body.expr(cur) {
                 Expr::Paren(inner)
-                | Expr::Method {
-                    receiver: inner, ..
-                }
                 | Expr::Field(inner, _)
                 | Expr::TupleField(inner, _)
                 | Expr::Index(inner, _)
                 | Expr::Unary(crate::body::UnOp::Deref, inner)
                 | Expr::Try(inner) => cur = inner,
+                Expr::Method {
+                    receiver: inner,
+                    params,
+                    ..
+                } => {
+                    if let Some(crate::sema::infer::Res::Fn(fn_item, _)) =
+                        self.typed.res.get(&cur).copied()
+                        && self.is_iter_mod(fn_item)
+                        && matches!(self.cx.name(fn_item), "zip" | "chain")
+                    {
+                        let args = self.body.list(params).to_vec();
+                        if let Some(&other) = args.first() {
+                            self.collect_copied_recv_roots(ExprId(other), peel_ref, out);
+                        }
+                    }
+                    cur = inner;
+                }
                 Expr::Ref {
                     raw: false,
                     expr: inner,
@@ -651,14 +676,17 @@ impl Checker<'_, '_> {
             }
         }
         let root = self.root_place(cur).map(|p| p.local);
-        let indirect = root.is_some_and(|r| {
+        if let Some(r) = root {
             let r_ty = self.local_ty(r);
-            cur == recv
+            let indirect = cur == recv
                 || self.is_ref_ty(r_ty)
                 || self.ty_holds_closure(r_ty)
-                || self.ty_holds_borrow(r_ty)
-        });
-        (root, indirect)
+                || self.ty_holds_borrow(r_ty);
+            if !out.iter().any(|&(existing, _)| existing == r) {
+                out.push((r, indirect));
+            }
+        }
+        root
     }
 
     pub(super) fn target_pointee_borrow_free(&mut self, target: u32) -> bool {

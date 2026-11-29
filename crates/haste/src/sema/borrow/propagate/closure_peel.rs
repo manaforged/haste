@@ -96,11 +96,17 @@ impl Checker<'_, '_> {
             return false;
         };
         let param_ty = self.local_ty(param_local);
-        let Kind::Ref(_, inner_ty) = *self.cx.types.kind(param_ty) else {
+        let inner_ty = if let Kind::Ref(_, inner) = *self.cx.types.kind(param_ty) {
+            Some(inner)
+        } else if self.ty_is_ref_or_free_tuple(param_ty) {
+            None
+        } else {
             return false;
         };
-        let unwrapped_body = self.unwrap_parens_and_empty_blocks(body);
-        if no_captures {
+        if let Some(inner_ty) = inner_ty
+            && no_captures
+        {
+            let unwrapped_body = self.unwrap_parens_and_empty_blocks(body);
             if matches!(*self.cx.types.kind(inner_ty), Kind::Ref(Mut::Not, _)) {
                 if let Expr::Unary(UnOp::Deref, inner) = *self.body.expr(unwrapped_body)
                     && self.expr_plain_local(inner) == Some(param_local)
@@ -146,6 +152,24 @@ impl Checker<'_, '_> {
             );
         }
         self.expr_peels_outer_ref(body, &outer_unpeeled)
+    }
+
+    fn ty_is_ref_or_free_tuple(&mut self, ty: Ty) -> bool {
+        let Kind::Tuple(items) = *self.cx.types.kind(ty) else {
+            return false;
+        };
+        let items = self.cx.types.substs(items).to_vec();
+        let mut saw_ref = false;
+        for item in items {
+            if matches!(*self.cx.types.kind(item), Kind::Ref(..))
+                || self.ty_is_ref_or_free_tuple(item)
+            {
+                saw_ref = true;
+            } else if !self.ty_is_borrow_free(item) {
+                return false;
+            }
+        }
+        saw_ref
     }
 
     fn collect_unpeeled_pat(&mut self, pat: PatId, outer_peeled: bool, out: &mut HashSet<u32>) {

@@ -311,3 +311,108 @@ fn base_db_unlock_regressions() {
     assert!(e_tag.to_string().contains("error[borrow]"), "got: {e_tag}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zip_map_collect_peels_borrow_free_side_and_rejects_escape() {
+    let core_src = format!(
+        "{MIN_CORE_TRAITS}\n{}",
+        concat!(
+            "#[lang = \"copy\"] pub trait Copy {}\n",
+            "impl Copy for u32 {}\n",
+            "impl Copy for usize {}\n",
+            "impl<T: ?Sized> Copy for &T {}\n",
+            "pub mod marker { pub struct PhantomData<T: ?Sized>; }\n",
+            "pub mod ops {\n",
+            "    #[lang = \"fn_once\"] pub trait FnOnce<Args> { type Output; fn call_once(self, args: Args) -> Self::Output; }\n",
+            "    #[lang = \"fn_mut\"] pub trait FnMut<Args>: FnOnce<Args> { fn call_mut(&mut self, args: Args) -> Self::Output; }\n",
+            "}\n",
+            "pub mod iter {\n",
+            "    pub trait IntoIterator { type Item; type IntoIter: Iterator<Item = Self::Item>; fn into_iter(self) -> Self::IntoIter; }\n",
+            "    pub trait FromIterator<A> { fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self; }\n",
+            "    pub struct Zip<A, B>(A, B);\n",
+            "    pub struct Map<I, F>(I, F);\n",
+            "    pub trait Iterator {\n",
+            "        type Item;\n",
+            "        fn zip<U: IntoIterator>(self, other: U) -> Zip<Self, U::IntoIter> where Self: crate::Sized { loop {} }\n",
+            "        fn map<B, F: crate::ops::FnMut<(Self::Item,), Output = B>>(self, f: F) -> Map<Self, F> where Self: crate::Sized { loop {} }\n",
+            "        fn collect<B: FromIterator<Self::Item>>(self) -> B where Self: crate::Sized { loop {} }\n",
+            "    }\n",
+            "    impl<I: Iterator> IntoIterator for I { type Item = I::Item; type IntoIter = I; fn into_iter(self) -> I { self } }\n",
+            "    impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> { type Item = (A::Item, B::Item); }\n",
+            "    impl<I: Iterator, B, F: crate::ops::FnMut<(I::Item,), Output = B>> Iterator for Map<I, F> { type Item = B; }\n",
+            "}\n",
+            "pub struct SliceIter<'a, T>(&'a [T]);\n",
+            "impl<'a, T> iter::Iterator for SliceIter<'a, T> { type Item = &'a T; }\n",
+            "impl<'a, T> iter::IntoIterator for &'a [T] { type Item = &'a T; type IntoIter = SliceIter<'a, T>; fn into_iter(self) -> SliceIter<'a, T> { SliceIter(self) } }\n",
+            "pub struct Vec<T>(marker::PhantomData<T>);\n",
+            "impl<T> Vec<T> {\n",
+            "    pub fn new() -> Self { Vec(marker::PhantomData) }\n",
+            "    pub fn push(&mut self, _v: T) {}\n",
+            "    pub fn split_first(&self) -> (&T, &[T]) { loop {} }\n",
+            "    pub fn iter(&self) -> SliceIter<'_, T> { loop {} }\n",
+            "    pub fn iter_mut(&mut self) {}\n",
+            "}\n",
+            "impl<'a, T> iter::IntoIterator for &'a Vec<T> { type Item = &'a T; type IntoIter = SliceIter<'a, T>; fn into_iter(self) -> SliceIter<'a, T> { loop {} } }\n",
+            "impl<T> iter::FromIterator<T> for Vec<T> { fn from_iter<I: iter::IntoIterator<Item = T>>(_: I) -> Self { loop {} } }\n",
+        ),
+    );
+    let app_src = concat!(
+        "use core::iter::Iterator;\n",
+        "use core::{SliceIter, Vec};\n",
+        "fn use_val<T>(_: T) {}\n",
+        "fn slice_iter<'a, T>(s: &'a [T]) -> SliceIter<'a, T> { loop {} }\n",
+        "struct Cmd<'a>(&'a u32, Vec<(&'a u32, u32)>);\n",
+        "fn ok_zip_map_collect_peels_slice_indices<'a>(expr: &'a u32, items: &[(&'a u32, u32)]) -> Vec<Cmd<'a>> {\n",
+        "    let mut cmds: Vec<Cmd<'a>> = Vec::new();\n",
+        "    let mut index: Vec<u32> = Vec::new();\n",
+        "    let (_first, rest) = index.split_first();\n",
+        "    let params: Vec<(&'a u32, u32)> = slice_iter(items)\n",
+        "        .zip(rest)\n",
+        "        .map(|((n, _v), i)| (*n, *i))\n",
+        "        .collect();\n",
+        "    cmds.push(Cmd(expr, params));\n",
+        "    index.iter_mut();\n",
+        "    cmds\n",
+        "}\n",
+        "fn bad_zip_map_collect_returns_zipped_ref<'a>(items: &[(&'a u32, u32)]) {\n",
+        "    let mut index: Vec<u32> = Vec::new();\n",
+        "    let (_first, rest) = index.split_first();\n",
+        "    let out: Vec<&u32> = slice_iter(items).zip(rest).map(|(_, i)| i).collect();\n",
+        "    index.iter_mut();\n",
+        "    use_val(out);\n",
+        "}\n",
+        "fn bad_zip_map_uncollected_keeps_borrow<'a>(items: &[(&'a u32, u32)]) {\n",
+        "    let mut index: Vec<u32> = Vec::new();\n",
+        "    let (_first, rest) = index.split_first();\n",
+        "    let it = slice_iter(items).zip(rest).map(|((n, _), _)| *n);\n",
+        "    index.iter_mut();\n",
+        "    use_val(it);\n",
+        "}\n",
+        "fn bad_zip_map_collect_temp_array_ref() {\n",
+        "    let mut s = 1u32;\n",
+        "    let index: Vec<u32> = Vec::new();\n",
+        "    let out: Vec<&u32> = slice_iter(&[&s]).zip(&index).map(|(a, _)| *a).collect();\n",
+        "    s = 2;\n",
+        "    use_val(out);\n",
+        "}\n",
+    );
+    let (dir, outline, names) =
+        load_borrow_fixture("zip_map_collect_peel", "2021", &core_src, app_src);
+    let mut cx = Context::new(&outline, &names, Cache::default());
+    run_borrow_on_item(
+        &mut cx,
+        find_app_item(&outline, "ok_zip_map_collect_peels_slice_indices"),
+        Substs::EMPTY,
+    )
+    .expect("zip+map+collect peeling borrow-free slice refs must release index borrow");
+    for bad in [
+        "bad_zip_map_collect_returns_zipped_ref",
+        "bad_zip_map_uncollected_keeps_borrow",
+        "bad_zip_map_collect_temp_array_ref",
+    ] {
+        let err = run_borrow_on_item(&mut cx, find_app_item(&outline, bad), Substs::EMPTY)
+            .expect_err(bad);
+        assert!(err.to_string().contains("error[borrow]"), "{bad}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
