@@ -249,8 +249,13 @@ impl super::super::Checker<'_, '_> {
             return false;
         };
         let mut base_ty = self.expr_ty(base);
-        while let Kind::Ref(_, inner) = *self.cx.types.kind(base_ty) {
+        while base_ty != Ty::NONE
+            && let Kind::Ref(_, inner) = *self.cx.types.kind(base_ty)
+        {
             base_ty = inner;
+        }
+        if base_ty == Ty::NONE {
+            return false;
         }
         let Kind::Adt(adt_item, _) = *self.cx.types.kind(base_ty) else {
             return false;
@@ -452,7 +457,11 @@ impl super::super::Checker<'_, '_> {
         let Some(call_expr) = self.current_expr else {
             return Ok(());
         };
-        let Kind::Adt(adt_item, _) = *self.cx.types.kind(self.expr_ty(call_expr)) else {
+        let call_ty = self.expr_ty(call_expr);
+        if call_ty == Ty::NONE {
+            return Ok(());
+        }
+        let Kind::Adt(adt_item, _) = *self.cx.types.kind(call_ty) else {
             return Ok(());
         };
         let Some((static_idx, total_lts)) = self.adt_static_lt_positions(adt_item) else {

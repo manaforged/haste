@@ -158,6 +158,9 @@ impl super::super::Checker<'_, '_> {
             ShareTarget::Local(_, ty) | ShareTarget::Ret(ty) => ty,
         };
         let mut src_ty = self.local_ty(local);
+        if src_ty == Ty::NONE {
+            return false;
+        }
         if peel {
             let Kind::Ref(_, inner) = *self.cx.types.kind(src_ty) else {
                 return false;
