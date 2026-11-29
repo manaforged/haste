@@ -340,6 +340,71 @@ pub fn case_stencil_reify_vtable(n: i64) -> i64 {
     reified.wrapping_add(virt)
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct WrapI64(i64);
+
+impl std::ops::Add for WrapI64 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0.wrapping_add(rhs.0))
+    }
+}
+
+impl std::ops::Sub for WrapI64 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0.wrapping_sub(rhs.0))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cold_reify_trap() -> ! {
+    panic!("cold")
+}
+
+fn reify_op_helper<T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T>>(
+    mut a: T,
+    mut b: T,
+    trap: bool,
+) -> T {
+    if trap {
+        cold_reify_trap();
+    }
+    a = a + b;
+    b = b - a;
+    a = a + b;
+    b = b + a;
+    a = a - b;
+    b = b + a;
+    a = a + b;
+    b = b - a;
+    a = a + b;
+    b = b + a;
+    a = a - b;
+    b = b + a;
+    a = a + b;
+    b = b - a;
+    a + b
+}
+
+#[inline(never)]
+fn reify_op_dispatch<T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T>>(
+    a: T,
+    b: T,
+    trap: bool,
+) -> T {
+    let f: fn(T, T, bool) -> T = reify_op_helper::<T>;
+    f(a, b, trap)
+}
+
+pub fn case_stencil_reify_devirt_operator(n: i64) -> i64 {
+    let wrapped = reify_op_dispatch(WrapI64(n), WrapI64(n.wrapping_add(3)), false).0;
+    let plain = reify_op_dispatch(n, n.wrapping_add(3), false);
+    wrapped.wrapping_add(plain)
+}
+
 pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_stencil_niche", case_stencil_niche),
     ("case_stencil_reorder", case_stencil_reorder),
@@ -350,4 +415,5 @@ pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_stencil_stack_probe", case_stencil_stack_probe),
     ("case_stencil_i128", case_stencil_i128),
     ("case_stencil_reify_vtable", case_stencil_reify_vtable),
+    ("case_stencil_reify_devirt_operator", case_stencil_reify_devirt_operator),
 ];

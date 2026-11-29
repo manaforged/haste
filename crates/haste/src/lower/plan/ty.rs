@@ -13,7 +13,7 @@ use crate::sema::ty::{Kind, Ty, float_bits, int_info};
 use super::super::stencil::{FootprintId, item_bits};
 use super::super::{Parts, Repr, repr};
 
-pub(super) use edges::{hash_call_edge, hash_drop_tree};
+pub(super) use edges::{hash_call_edge, hash_devirt_inline, hash_drop_tree};
 pub(super) use facts::{hash_dyn_facts, hash_ty_facts};
 
 #[derive(Clone, Copy)]
