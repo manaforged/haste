@@ -136,7 +136,10 @@ impl Lower<'_, '_> {
         self.jump(head, &[]);
         self.enter(head);
         let depth = self.owned.len();
-        let test = self.expr(cond)?;
+        self.in_loop_header += 1;
+        let cond_res = self.expr(cond);
+        self.in_loop_header -= 1;
+        let test = cond_res?;
         if self.open && !self.cond_has_let(cond) {
             self.end_statement(depth)?;
         }

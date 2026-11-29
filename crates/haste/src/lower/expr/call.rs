@@ -340,7 +340,7 @@ impl Lower<'_, '_> {
     }
 
     fn inline_callee(&mut self, index: usize) -> Result<Option<Arc<InlinedCallee>>> {
-        let in_loop = self.loops.iter().any(|frame| !frame.block);
+        let in_loop = self.in_loop_header > 0 || self.loops.iter().any(|frame| !frame.block);
         let Some(limit) = super::super::budget::caller_inline_limit(
             self.cx,
             self.reached,
