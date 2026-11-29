@@ -478,7 +478,12 @@ fn retain_stores_after_unknown(
     });
 }
 
-fn handle_unknown(func: &mut Function, ctx: &mut ScanCtx<'_, '_, '_>, inst: Inst) -> Step {
+fn handle_unknown(
+    func: &mut Function,
+    ctx: &mut ScanCtx<'_, '_, '_>,
+    inst: Inst,
+    cur_insts: &[Inst],
+) -> Step {
     if let Some((wloc, ..)) = try_fold_private_rmw(
         func,
         (ctx.join.cfg, ctx.state.prov, ctx.block, inst),
@@ -502,7 +507,7 @@ fn handle_unknown(func: &mut Function, ctx: &mut ScanCtx<'_, '_, '_>, inst: Inst
         && let Some(op) = copy_len(&func.insts[inst.index()].op, ctx.state.consts)
         && let Some(stores) = try_scalarize_slot_move(
             func,
-            (ctx.join.cfg, ctx.state.prov, ctx.block, inst),
+            (ctx.join.cfg, ctx.state.prov, ctx.block, inst, cur_insts),
             op,
             ctx.state.subst,
             ctx.known,
@@ -613,7 +618,7 @@ pub(super) fn scan(
         let step = match effect(func, ctx.state, inst) {
             Effect::Read(loc, ty, result) => handle_read(func, &mut ctx, (inst, loc, ty, result)),
             Effect::Write(loc, ty, value) => handle_write(func, &mut ctx, (inst, loc, ty, value)),
-            Effect::Unknown => handle_unknown(func, &mut ctx, inst),
+            Effect::Unknown => handle_unknown(func, &mut ctx, inst, &insts),
             Effect::None => Step::Keep,
         };
         match step {

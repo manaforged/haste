@@ -463,6 +463,94 @@ pub fn case_format_args_const_shadow(input: i64) -> i64 {
     format_const_shadow::render(input).len() as i64
 }
 
+fn case_scalarize_slot_move_sret(input: i64) -> i64 {
+    #[derive(Clone)]
+    struct Big([i64; 8]);
+
+    #[inline(never)]
+    fn clone_big(b: &Big) -> Big {
+        Big(b.0)
+    }
+
+    #[inline(never)]
+    fn collect_pairs(src: &[(Big, Option<u32>)], idxs: &[usize]) -> Vec<(Big, Option<u32>)> {
+        idxs.iter()
+            .map(|&i| {
+                let item = &src[i];
+                (clone_big(&item.0), item.1)
+            })
+            .collect()
+    }
+
+    let base = input;
+    let src = vec![
+        (
+            Big([
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+            ]),
+            Some(42),
+        ),
+        (
+            Big([
+                base + 10,
+                base + 20,
+                base + 30,
+                base + 40,
+                base + 50,
+                base + 60,
+                base + 70,
+                base + 80,
+            ]),
+            None,
+        ),
+    ];
+    let out = collect_pairs(&src, &[0, 1]);
+    let mut acc = 0i64;
+    for (big, tag) in &out {
+        for &v in &big.0 {
+            acc = acc.wrapping_add(v);
+        }
+        acc = acc.wrapping_add(i64::from(tag.unwrap_or(0)));
+    }
+    acc
+}
+
+fn case_andn_tst_fusion(input: i64) -> i64 {
+    #[inline(never)]
+    fn test_mask(rem: u64, r: u64, k: u64) -> u64 {
+        if rem & !(r | k) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline(never)]
+    fn test_mask_u8(rem: u8, r: u8, k: u8) -> u8 {
+        if rem & !(r | k) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    let rem = (input as u64) | 1;
+    let r = (input.wrapping_mul(2) as u64) & !1;
+    let k = (input.wrapping_mul(4) as u64) & !1;
+    let a = test_mask(rem, r, k);
+    let b = test_mask(rem, rem, 0);
+    let c = u64::from(test_mask_u8(rem as u8, r as u8, k as u8));
+    let d = u64::from(test_mask_u8(rem as u8, rem as u8, 0));
+    (a * 1000 + b * 100 + c * 10 + d) as i64
+}
+
 pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_lazy_table", case_lazy_table),
     ("case_wide_float", case_wide_float),
@@ -494,4 +582,6 @@ pub const CASES: &[(&str, fn(i64) -> i64)] = &[
     ("case_reg_trial_sum_obligation", case_reg_trial_sum_obligation),
     ("case_const_slice_unwrap", case_const_slice_unwrap),
     ("case_format_args_const_shadow", case_format_args_const_shadow),
+    ("case_scalarize_slot_move_sret", case_scalarize_slot_move_sret),
+    ("case_andn_tst_fusion", case_andn_tst_fusion),
 ];

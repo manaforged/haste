@@ -7,27 +7,33 @@ use crate::ir::{Binary, Function, Inst, Op, Unary, Value};
 use crate::live::{Sib, SibBase};
 use crate::x64::asm::Reg;
 
-pub(super) fn try_elide_andn_bnot(
+pub(super) fn fuse_andn(
     func: &Function,
     plan: &mut Plan<Reg>,
     (uses, pos_of): (&[u32], &[Site]),
-    (b_idx, pos): (usize, usize),
-    (x, y): (Value, Value),
+    cand_band: &[(usize, usize, Value, Binary, Value, Value)],
 ) {
-    for (cand, other) in [(x, y), (y, x)] {
-        if !plan
-            .const_of(other)
-            .is_some_and(|m| matches!(m, 0xFF | 0xFFFF | 0xFFFF_FFFF))
-            && uses[cand.index()] == 1
-            && !plan.elided[cand.index()]
-            && let Some((cb, cpos, cinst)) = pos_of[cand.index()]
-            && cb == b_idx
-            && cpos < pos
-            && let Op::Unary(Unary::Bnot, inner) = func.insts[cinst.index()].op
-            && preserved(func, plan, b_idx, cpos, pos, &[], inner)
-        {
-            plan.elided[cand.index()] = true;
-            break;
+    for &(b_idx, pos, res, op, x, y) in cand_band {
+        if op != Binary::Band || plan.elided[res.index()] {
+            continue;
+        }
+        for (cand, other) in [(x, y), (y, x)] {
+            if !plan.elided[other.index()]
+                && !plan
+                    .const_of(other)
+                    .is_some_and(|m| matches!(m, 0xFF | 0xFFFF | 0xFFFF_FFFF))
+                && uses[cand.index()] == 1
+                && !plan.elided[cand.index()]
+                && let Some((cb, cpos, cinst)) = pos_of[cand.index()]
+                && cb == b_idx
+                && cpos < pos
+                && let Op::Unary(Unary::Bnot, inner) = func.insts[cinst.index()].op
+                && !plan.elided[inner.index()]
+                && preserved(func, plan, b_idx, cpos, pos, &[], inner)
+            {
+                plan.elided[cand.index()] = true;
+                break;
+            }
         }
     }
 }
@@ -148,10 +154,10 @@ pub(super) fn fuse_bextr(
     func: &Function,
     plan: &mut Plan<Reg>,
     (uses, pos_of): (&[u32], &[Site]),
-    cand_bextr: Vec<(usize, usize, Value, Binary, Value, Value)>,
+    cand_bextr: &[(usize, usize, Value, Binary, Value, Value)],
 ) {
     let def_inst = |v: Value| pos_of[v.index()].map(|(_, _, inst)| inst);
-    for (b_idx, pos, res, op, x, y) in cand_bextr {
+    for &(b_idx, pos, res, op, x, y) in cand_bextr {
         if plan.elided[res.index()] || plan.elided[x.index()] || plan.elided[y.index()] {
             continue;
         }
@@ -245,5 +251,51 @@ pub(super) fn apply_lea_sibs(
         for (v, _) in m.elide {
             plan.elided[v.index()] = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::builder::FunctionBuilder;
+    use crate::ir::{AbiParam, CallConv, Function, IntCC, Signature, Type};
+    use crate::{Effort, Target};
+
+    #[test]
+    fn andn_fusion_keeps_bnot_when_band_elided_by_tst() {
+        let mut sig = Signature::new(CallConv::Internal);
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.params.push(AbiParam::new(Type::I64));
+        sig.returns.push(AbiParam::new(Type::I64));
+        let mut func = Function::new(sig);
+        {
+            let mut b = FunctionBuilder::new(&mut func);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let rem = b.block_params(entry)[0];
+            let r = b.block_params(entry)[1];
+            let k = b.block_params(entry)[2];
+            let rk = b.ins().bor(r, k);
+            let not_rk = b.ins().bnot(rk);
+            let masked = b.ins().band(rem, not_rk);
+            let zero = b.ins().iconst(Type::I64, 0);
+            let nz = b.ins().icmp(IntCC::NotEqual, masked, zero);
+            let one = b.ins().iconst(Type::I64, 1);
+            let out = b.ins().select(nz, one, zero);
+            b.ins().return_(&[out]);
+        }
+        let mut target = *Target::find("x86_64-unknown-linux-gnu").expect("x64 linux target");
+        target.effort = Effort::Full;
+        let code = crate::compile(func, &target).expect("compile x64");
+        let bytes = code.bytes();
+        let has_not_or_andn = bytes
+            .windows(3)
+            .any(|w| (w[0] & 0xF8) == 0x48 && w[1] == 0xF7 && (w[2] & 0x38) == 0x10)
+            || bytes.windows(4).any(|w| w[0] == 0xC4 && w[3] == 0xF2);
+        assert!(
+            has_not_or_andn,
+            "expected not or andn in compiled bytes: {bytes:02x?}"
+        );
     }
 }
