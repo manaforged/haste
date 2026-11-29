@@ -268,6 +268,12 @@ impl Checker<'_, '_> {
     fn param_bound_reqs(&self, sig: &Signature, src: &Source, param_ty: TyId) -> ParamBounds {
         let mut out = ParamBounds::default();
         let outer_params = sig_type_params(sig, src);
+        let outer_lts: Vec<&str> = sig
+            .generics
+            .iter()
+            .filter(|g| g.kind == crate::body::sig::GenericKind::Lifetime)
+            .map(|g| src.text(g.name))
+            .collect();
         let check_bounds = |list: List| {
             for &b_id in sig.body.list(list) {
                 match sig.body.bounds[b_id as usize] {
@@ -294,6 +300,7 @@ impl Checker<'_, '_> {
                                         src,
                                         out_ty,
                                         &outer_params,
+                                        &outer_lts,
                                     )
                                 });
                                 let mut out_lts = Lifetimes::default();

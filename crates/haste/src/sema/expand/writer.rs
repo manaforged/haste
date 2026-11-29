@@ -199,6 +199,11 @@ impl Writer {
         {
             return Ok(next);
         }
+        if matches!(src.kind(at), TokenKind::Pound)
+            && let Some(next) = self.attr_macro(cx, run, at)?
+        {
+            return Ok(next);
+        }
         if src.kind(at) != TokenKind::Bang {
             return self.non_bang(cx, src, at);
         }
@@ -332,6 +337,73 @@ impl Writer {
         }
     }
 
+    fn attr_macro(&mut self, cx: &mut Context<'_>, run: Run<'_>, at: u32) -> Result<Option<u32>> {
+        let src = run.src;
+        let mut cur = at;
+        let mut matched = None;
+        while cur + 1 < src.len()
+            && src.kind(cur) == TokenKind::Pound
+            && src.kind(cur + 1) == TokenKind::OpenBracket
+        {
+            let close = src.pair(cur + 1);
+            if matched.is_none()
+                && let Some(path) = attr_path_range(src, cur + 2, close)
+                && let Some(found) = self.find_macro(cx, run, path, plain(src.text(path.1)))?
+                && found.outer().is_none()
+                && let (def_src, def_item) = cx.item(found)
+                && matches!(proc_kind(def_src, def_item), Some((_, ProcKind::Attribute)))
+            {
+                matched = Some((cur, path.1, close, found));
+            }
+            cur = close + 1;
+        }
+        let Some((attr_start, path_end, attr_close, found)) = matched else {
+            return Ok(None);
+        };
+        if run.depth as usize >= crate::RECURSION_LIMIT {
+            bail!("macro recursion limit reached");
+        }
+        let end = crate::outline::scan::item_end(src, at)?;
+        if end <= cur {
+            return Ok(None);
+        }
+        let krate = self.home.krate as usize;
+        let input = crate::macros::attr_input(
+            &cx.outline.deps[krate],
+            krate,
+            src,
+            (attr_start, path_end, attr_close),
+            (at, end),
+        );
+        let key = (found, input);
+        let output = match cx.outline.procs.get(&key) {
+            Some(Ok(text)) => Source::parse(src.path.clone(), text.clone())?,
+            Some(Err(error)) => bail!("{}: {error}", cx.name(found)),
+            None => {
+                cx.asks.procs.borrow_mut().push(key);
+                return Ok(Some(end));
+            }
+        };
+        let block = self.offset + self.out.len();
+        self.calls.insert(run.shift + at, block);
+        self.out.lexed("{");
+        self.out.copy_range(&output, 0, output.len());
+        self.out.space();
+        self.out.lexed("}");
+        self.scan(
+            cx,
+            Run {
+                src: &output,
+                from: 0,
+                shift: block + 1,
+                depth: run.depth + 1,
+                call: run.call_at(attr_start),
+            },
+            output.len(),
+        )?;
+        Ok(Some(end))
+    }
+
     fn module_file(&mut self, cx: &mut Context<'_>, run: Run<'_>, at: u32) -> Result<Option<u32>> {
         let src = run.src;
         let mut attrs = Vec::new();
@@ -451,4 +523,23 @@ impl Writer {
         out.finish(run.src.path.clone())
             .map(|src| Some((src, None)))
     }
+}
+
+fn attr_path_range(src: &Source, start: u32, close: u32) -> Option<(u32, u32)> {
+    let mut at = start;
+    if at + 1 < close && src.kind(at) == TokenKind::Colon && src.kind(at + 1) == TokenKind::Colon {
+        at += 2;
+    }
+    if at >= close || !is_name(src.kind(at)) {
+        return None;
+    }
+    let mut end = at;
+    while end + 3 <= close
+        && src.kind(end + 1) == TokenKind::Colon
+        && src.kind(end + 2) == TokenKind::Colon
+        && is_name(src.kind(end + 3))
+    {
+        end += 3;
+    }
+    Some((start, end))
 }

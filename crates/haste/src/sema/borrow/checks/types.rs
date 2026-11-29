@@ -72,38 +72,43 @@ impl Checker<'_, '_> {
             && !self.ty_holds_borrow(ty)
     }
 
-    fn ty_holds_borrow_inner(&mut self, ty: Ty, seen: &mut HashSet<Ty>, include_dyn: bool) -> bool {
+    pub(super) fn ty_holds_borrow_inner(
+        &mut self,
+        ty: Ty,
+        seen: &mut HashSet<Ty>,
+        dyn_ok: bool,
+    ) -> bool {
         if ty == Ty::NONE || !seen.insert(ty) {
             return false;
         }
         match self.cx.types.kind(ty).clone() {
             Kind::Ref(..) => true,
-            Kind::Dyn(..) => include_dyn,
+            Kind::Dyn(of, args, ..) => dyn_ok && self.dyn_holds_borrow(of, args, seen),
             Kind::Slice(elem) | Kind::Array(elem, _) | Kind::Pat(elem, ..) => {
-                self.ty_holds_borrow_inner(elem, seen, include_dyn)
+                self.ty_holds_borrow_inner(elem, seen, dyn_ok)
             }
             Kind::Tuple(items) => {
                 let items = self.cx.types.substs(items).to_vec();
                 items
                     .into_iter()
-                    .any(|item| self.ty_holds_borrow_inner(item, seen, include_dyn))
+                    .any(|item| self.ty_holds_borrow_inner(item, seen, dyn_ok))
             }
             Kind::FnPtr(params, ret) | Kind::UnsafeFnPtr(params, ret) => {
                 let params = self.cx.types.substs(params).to_vec();
-                self.ty_holds_borrow_inner(ret, seen, include_dyn)
+                self.ty_holds_borrow_inner(ret, seen, dyn_ok)
                     || params
                         .into_iter()
-                        .any(|p| self.ty_holds_borrow_inner(p, seen, include_dyn))
+                        .any(|p| self.ty_holds_borrow_inner(p, seen, dyn_ok))
             }
             Kind::Proj(id) => {
                 let proj = self.cx.types.proj(id);
                 let args = self.cx.types.substs(proj.args).to_vec();
                 let own = self.cx.types.substs(proj.own).to_vec();
-                self.ty_holds_borrow_inner(proj.self_ty, seen, include_dyn)
+                self.ty_holds_borrow_inner(proj.self_ty, seen, dyn_ok)
                     || args
                         .into_iter()
                         .chain(own)
-                        .any(|arg| self.ty_holds_borrow_inner(arg, seen, include_dyn))
+                        .any(|arg| self.ty_holds_borrow_inner(arg, seen, dyn_ok))
                     || {
                         let (src, entry) = self.cx.item(proj.assoc);
                         entry.name.is_some_and(|at| {
@@ -114,12 +119,12 @@ impl Checker<'_, '_> {
                         })
                     }
             }
-            Kind::Closure(..) => self.closure_ty_holds_borrow(ty, seen, include_dyn),
+            Kind::Closure(..) => self.closure_ty_holds_borrow(ty, seen, dyn_ok),
             Kind::Adt(item, args) => {
                 let args = self.cx.types.substs(args).to_vec();
                 if args
                     .into_iter()
-                    .any(|arg| self.ty_holds_borrow_inner(arg, seen, include_dyn))
+                    .any(|arg| self.ty_holds_borrow_inner(arg, seen, dyn_ok))
                 {
                     return true;
                 }
@@ -134,12 +139,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn closure_ty_holds_borrow(
-        &mut self,
-        ty: Ty,
-        seen: &mut HashSet<Ty>,
-        include_dyn: bool,
-    ) -> bool {
+    fn closure_ty_holds_borrow(&mut self, ty: Ty, seen: &mut HashSet<Ty>, dyn_ok: bool) -> bool {
         let Kind::Closure(parent, _, at) = *self.cx.types.kind(ty) else {
             return false;
         };
@@ -152,7 +152,7 @@ impl Checker<'_, '_> {
                             .get(c.local as usize)
                             .map_or(Ty::NONE, |l| l.ty),
                         seen,
-                        include_dyn,
+                        dyn_ok,
                     )
             }) {
                 return true;
@@ -162,7 +162,7 @@ impl Checker<'_, '_> {
                     self.ty_holds_borrow_inner(
                         info.typed.locals.get(p as usize).map_or(Ty::NONE, |l| l.ty),
                         seen,
-                        include_dyn,
+                        dyn_ok,
                     )
                 });
             }
@@ -173,7 +173,7 @@ impl Checker<'_, '_> {
         {
             return closure.captures.iter().any(|c| {
                 c.by != By::Value
-                    || self.ty_holds_borrow_inner(self.local_ty(c.local), seen, include_dyn)
+                    || self.ty_holds_borrow_inner(self.local_ty(c.local), seen, dyn_ok)
             });
         }
         true

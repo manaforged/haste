@@ -85,7 +85,8 @@ impl Infer<'_, '_> {
         if let Some(found) = self.default_self_value(&current, owner, (name, &given))? {
             return Ok(found);
         }
-        if let Some((member, args)) = self.inherent_member(owner, name)? {
+        let (inherent, inherent_fallback) = self.inherent_member(owner, name)?;
+        if let Some((member, args)) = inherent {
             return self.member_value(member, args, given);
         }
         if let Kind::Adt(item, substs) = *self.cx.types.kind(self.resolve(owner))
@@ -124,6 +125,9 @@ impl Infer<'_, '_> {
             if self.implements(of, owner)? {
                 return self.trait_value(of, (Some(owner), None), (name, given));
             }
+        }
+        if let Some((member, args)) = inherent_fallback {
+            return self.member_value(member, args, given);
         }
         match traits[..] {
             [of] if matches!(self.cx.types.kind(self.resolve(owner)), Kind::Var(_)) => {

@@ -390,7 +390,26 @@ fn resolve_slot_lts(
             }
         }
     }
-    let self_elided = allow_self_elided && impl_has_elided && has_self;
+    let mut self_bounded = false;
+    if has_self {
+        for pred in &sig.predicates {
+            if !pred_matches_name_in(&sig.body, src, pred, "Self") {
+                continue;
+            }
+            for &b_id in sig.body.list(pred.bounds) {
+                if let Bound::Lifetime(lt) = sig.body.bounds[b_id as usize] {
+                    let text = src.text(lt);
+                    if is_named_lt(text) {
+                        self_bounded = true;
+                        if !named.iter().any(|n| n == text) {
+                            named.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let self_elided = allow_self_elided && impl_has_elided && has_self && !self_bounded;
     let mut has_elided =
         lts.has_elided || self_elided || has_unbounded_type_param(sig, src, lts, static_names);
     let mut ty_param_only = false;
@@ -583,21 +602,24 @@ pub(in super::super) fn ast_ty_may_carry_elided_lt(
     src: &Source,
     ty_id: TyId,
     outer_params: &[&str],
+    outer_lts: &[&str],
 ) -> bool {
     match *body.ty(ty_id) {
         AstTy::Never | AstTy::Ptr { .. } => false,
         AstTy::Paren(t) | AstTy::Slice(t) | AstTy::Array(t, _) | AstTy::Pat(t, _) => {
-            ast_ty_may_carry_elided_lt(body, src, t, outer_params)
+            ast_ty_may_carry_elided_lt(body, src, t, outer_params, outer_lts)
         }
         AstTy::Tuple(list) => body
             .list(list)
             .iter()
-            .any(|&t| ast_ty_may_carry_elided_lt(body, src, TyId(t), outer_params)),
+            .any(|&t| ast_ty_may_carry_elided_lt(body, src, TyId(t), outer_params, outer_lts)),
         AstTy::Ref {
             lifetime: Some(lt),
             ty,
             ..
-        } if src.text(lt) == "'static" => ast_ty_may_carry_elided_lt(body, src, ty, outer_params),
+        } if src.text(lt) == "'static" || outer_lts.contains(&src.text(lt)) => {
+            ast_ty_may_carry_elided_lt(body, src, ty, outer_params, outer_lts)
+        }
         AstTy::Path(path_id) => {
             let p = body.path(path_id);
             let segs = body.list(p.segments);
@@ -611,20 +633,24 @@ pub(in super::super) fn ast_ty_may_carry_elided_lt(
             {
                 return false;
             }
-            if is_owned_container(name)
-                && let Some(Args::Angle(args)) = seg.args
-            {
-                return body
-                    .list(args)
+            if let Some(Args::Angle(args)) = seg.args {
+                let list = body.list(args);
+                let has_explicit_lt = list
                     .iter()
-                    .any(|&a| match body.args[a as usize] {
+                    .any(|&a| matches!(body.args[a as usize], GenericArg::Lifetime(_)));
+                if is_owned_container(name) || has_explicit_lt {
+                    return list.iter().any(|&a| match body.args[a as usize] {
                         GenericArg::Ty(t) | GenericArg::Binding { ty: t, .. } => {
-                            ast_ty_may_carry_elided_lt(body, src, t, outer_params)
+                            ast_ty_may_carry_elided_lt(body, src, t, outer_params, outer_lts)
                         }
-                        GenericArg::Lifetime(lt) => src.text(lt) != "'static",
+                        GenericArg::Lifetime(lt) => {
+                            let text = src.text(lt);
+                            text != "'static" && !outer_lts.contains(&text)
+                        }
                         GenericArg::Const(_) => false,
                         GenericArg::Constraint { .. } => true,
                     });
+                }
             }
             true
         }

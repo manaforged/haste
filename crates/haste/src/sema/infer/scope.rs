@@ -627,11 +627,16 @@ impl<'a> Infer<'_, 'a> {
     }
 
     /// The inherent member `name` of type `ty`, with the type arguments of the impl that holds it.
-    pub fn inherent_member(&mut self, ty: Ty, name: &str) -> Result<Option<(ItemRef, Vec<Ty>)>> {
+    pub fn inherent_member(
+        &mut self,
+        ty: Ty,
+        name: &str,
+    ) -> Result<(Option<(ItemRef, Vec<Ty>)>, Option<(ItemRef, Vec<Ty>)>)> {
         let ty = self.resolve(ty);
         let Some(head) = head(self.cx.types.kind(ty)) else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        let mut fallback = None;
         for block in self.cx.inherent(head) {
             let Some(member) = self.cx.member(block, name) else {
                 continue;
@@ -640,10 +645,15 @@ impl<'a> Infer<'_, 'a> {
                 continue;
             }
             if let Some(args) = self.trial(|infer| Ok(infer.match_impl(block, ty)))? {
-                return Ok(Some((member, args)));
+                if self.probe(|infer| infer.bounds_hold(block, &args, 0))? {
+                    return Ok((Some((member, args)), None));
+                }
+                if fallback.is_none() {
+                    fallback = Some((member, args));
+                }
             }
         }
-        Ok(None)
+        Ok((None, fallback))
     }
 
     /// Fresh type arguments for impl `block` that make its self type `ty`, or none when no arguments do.

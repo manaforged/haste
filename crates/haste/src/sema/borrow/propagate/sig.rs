@@ -154,23 +154,6 @@ impl<'a> Checker<'_, 'a> {
         self.sig_borrow_sources(expr, fn_item, Some(receiver), params, state)
     }
 
-    fn method_recv_borrow_sources(
-        &mut self,
-        call: ExprId,
-        recv: ExprId,
-        mutable: bool,
-        state: &State,
-    ) -> Vec<BorrowSource> {
-        let Some(mut p) = self.root_place(recv) else {
-            return self.non_place_borrow_sources(recv, mutable, state, None);
-        };
-        let derefs = self.typed.adjusts.get(&call).map_or(0, |a| a.derefs);
-        if derefs > 0 {
-            self.apply_deref_steps(call, self.expr_ty(recv), derefs, &mut p);
-        }
-        self.place_to_sources(&p, mutable, state)
-    }
-
     pub(super) fn normalize_sig_args(
         &self,
         receiver: Option<ExprId>,

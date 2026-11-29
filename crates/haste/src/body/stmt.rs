@@ -153,6 +153,10 @@ impl Cursor<'_> {
         if self.item_ahead() {
             let end = scan::item_end(self.src, start)?;
             self.at = end;
+            if let Some(&block) = self.config.calls.and_then(|calls| calls.get(&start)) {
+                let expr = self.expanded(block, start)?;
+                return Ok((Stmt::Expr(expr, true), None));
+            }
             return Ok((Stmt::Item(start, end), None));
         }
         if self.is_word("let") {

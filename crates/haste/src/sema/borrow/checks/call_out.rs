@@ -593,3 +593,30 @@ fn collect_seg_non_callable_names<'s>(
         _ => {}
     }
 }
+
+impl Checker<'_, '_> {
+    pub(super) fn dyn_holds_borrow(
+        &mut self,
+        of: crate::names::ItemRef,
+        args: crate::sema::substs::Substs,
+        seen: &mut rustc_hash::FxHashSet<Ty>,
+    ) -> bool {
+        let has_lt = self.cx.trait_generics(of).map_or(true, |tg| {
+            tg.1.params.iter().any(|g| g.kind == GenericKind::Lifetime)
+        });
+        if has_lt
+            || !super::trait_has_static_supertrait(
+                self.cx,
+                of,
+                &mut rustc_hash::FxHashSet::default(),
+                &mut rustc_hash::FxHashMap::default(),
+            )
+        {
+            return true;
+        }
+        let items = self.cx.types.substs(args).to_vec();
+        items
+            .into_iter()
+            .any(|a| self.ty_holds_borrow_inner(a, seen, true))
+    }
+}
