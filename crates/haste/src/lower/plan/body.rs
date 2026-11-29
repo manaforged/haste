@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use crate::body::ExprId;
 use crate::names::ItemRef;
 use crate::sema::Context;
-use crate::sema::infer::{BodyTables, Coercion, LazyTables, Res, Shape, Typed};
+use crate::sema::infer::{BodyTables, Coercion, LazyTables, Res, Shape, SiteKey, Typed};
 use crate::sema::layout::field_offset;
 use crate::sema::reach::Reached;
 use crate::sema::summary::{ConstHole, PolyInst};
@@ -16,7 +16,8 @@ use super::BodyFootprintPlan;
 use super::build::build_plan;
 use super::sites::{closure_locals, closure_own_calls, hash_plan_sites};
 use super::ty::{
-    HashMix, hash_call_edge, hash_drop_tree, hash_dyn_facts, hash_num_tag, hash_ty_facts,
+    HashMix, hash_call_edge, hash_devirt_inline, hash_drop_tree, hash_dyn_facts, hash_num_tag,
+    hash_ty_facts,
 };
 
 pub(super) fn eval_body_footprint(
@@ -164,7 +165,7 @@ fn eval_poly_body(
         }
     }
     hash_plan_sites(cx, reached, mix, plan, typed)?;
-    hash_poly_flow_and_coercions(cx, mix, typed, poly)?;
+    hash_poly_flow_and_coercions(cx, (reached, slots), inline, mix, (typed, poly), cycle_root)?;
     for &(ci, cs) in &poly.summary.fixed_calls {
         hash_call_edge(cx, (reached, slots), inline, mix, index, ci, cs, cycle_root)?;
     }
@@ -300,7 +301,14 @@ fn eval_eager_body(
     }
     hash_eager_tables(cx, mix, plan, tables, is_closure);
     hash_plan_sites(cx, reached, mix, plan, typed)?;
-    hash_eager_flow_and_coercions(cx, mix, plan, typed, tables, is_closure)?;
+    hash_eager_flow_and_coercions(
+        cx,
+        (reached, slots),
+        inline,
+        mix,
+        (plan, typed, tables, is_closure),
+        cycle_root,
+    )?;
     match closure {
         Some(cb) => {
             for (ci, cs) in closure_own_calls(cx, plan, typed, tables, cb)? {
@@ -345,9 +353,11 @@ fn hash_try_expr(
 
 fn hash_poly_flow_and_coercions(
     cx: &mut Context<'_>,
+    (reached, slots): (&Reached, &dyn Slots),
+    inline: &mut Inline,
     mix: &mut HashMix,
-    typed: &Typed,
-    poly: &PolyInst,
+    (typed, poly): (&Typed, &PolyInst),
+    cycle_root: &mut usize,
 ) -> Result<()> {
     let tpl = &poly.summary.template;
     for (_, f) in &tpl.fors {
@@ -362,18 +372,26 @@ fn hash_poly_flow_and_coercions(
         hash_try_expr(cx, mix, flow_ty, t.stop, t.proceed)?;
     }
     for (&id, c) in &tpl.coercions {
-        hash_one_coercion(cx, mix, typed, id, c, Some(poly))?;
+        hash_one_coercion(
+            cx,
+            (reached, slots),
+            inline,
+            mix,
+            (typed, Some(poly)),
+            (id, c),
+            cycle_root,
+        )?;
     }
     Ok(())
 }
 
 fn hash_eager_flow_and_coercions(
     cx: &mut Context<'_>,
+    (reached, slots): (&Reached, &dyn Slots),
+    inline: &mut Inline,
     mix: &mut HashMix,
-    plan: &BodyFootprintPlan,
-    typed: &Typed,
-    tables: &BodyTables,
-    is_closure: bool,
+    (plan, typed, tables, is_closure): (&BodyFootprintPlan, &Typed, &BodyTables, bool),
+    cycle_root: &mut usize,
 ) -> Result<()> {
     for (&id, f) in &tables.fors {
         if !is_closure || plan.contains_expr(id) {
@@ -387,7 +405,15 @@ fn hash_eager_flow_and_coercions(
     }
     for (&id, c) in &tables.coercions {
         if !is_closure || plan.contains_expr(id) {
-            hash_one_coercion(cx, mix, typed, id, c, None)?;
+            hash_one_coercion(
+                cx,
+                (reached, slots),
+                inline,
+                mix,
+                (typed, None),
+                (id, c),
+                cycle_root,
+            )?;
         }
     }
     Ok(())
@@ -395,11 +421,12 @@ fn hash_eager_flow_and_coercions(
 
 fn hash_one_coercion(
     cx: &mut Context<'_>,
+    (reached, slots): (&Reached, &dyn Slots),
+    inline: &mut Inline,
     mix: &mut HashMix,
-    typed: &Typed,
-    id: ExprId,
-    c: &Coercion,
-    poly: Option<&PolyInst>,
+    (typed, poly): (&Typed, Option<&PolyInst>),
+    (id, c): (ExprId, &Coercion),
+    cycle_root: &mut usize,
 ) -> Result<()> {
     let sub = |cx: &Context<'_>, t: Ty| poly.map_or(t, |p| p.sub_ty(&cx.types, t));
     match c {
@@ -426,8 +453,18 @@ fn hash_one_coercion(
             hash_ty_facts(cx, mix, ty)?;
             let obj = sub(cx, vt.object);
             hash_ty_facts(cx, mix, obj)?;
+            for r in vt.calls() {
+                if let Res::Fn(ci, cs) = *r {
+                    hash_devirt_inline(cx, (reached, slots), inline, mix, (ci, cs), cycle_root)?;
+                }
+            }
         }
-        Coercion::Reify(_) => mix.byte(5),
+        Coercion::Reify(_) => {
+            mix.byte(5);
+            if let Some((ci, cs)) = typed.site_fn(SiteKey::CoercionReify(id)) {
+                hash_devirt_inline(cx, (reached, slots), inline, mix, (ci, cs), cycle_root)?;
+            }
+        }
         Coercion::Deref(steps, to) => {
             mix.byte(6);
             mix.usize(steps.len());
@@ -443,7 +480,15 @@ fn hash_one_coercion(
             mix.byte(7);
             let target_ty = sub(cx, *target);
             hash_ty_facts(cx, mix, target_ty)?;
-            hash_one_coercion(cx, mix, typed, id, inner, poly)?;
+            hash_one_coercion(
+                cx,
+                (reached, slots),
+                inline,
+                mix,
+                (typed, poly),
+                (id, inner),
+                cycle_root,
+            )?;
         }
     }
     Ok(())

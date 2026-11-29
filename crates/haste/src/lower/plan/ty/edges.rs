@@ -209,6 +209,32 @@ pub(in super::super) fn hash_call_edge(
     )
 }
 
+pub(in super::super) fn hash_devirt_inline(
+    cx: &mut Context<'_>,
+    (reached, slots): (&Reached, &dyn Slots),
+    inline: &mut Inline,
+    mix: &mut HashMix,
+    (item, substs): (ItemRef, Substs),
+    cycle_root: &mut usize,
+) -> Result<()> {
+    if !slots.allow_inline() || cx.intrinsic(item).is_some() || cx.track_caller(item) {
+        return Ok(());
+    }
+    let callee_idx = reached_index_of(cx, reached, slots, (item, substs))?;
+    let Some(limit) = budget::inline_limit(cx, reached, callee_idx) else {
+        mix.byte(0);
+        return Ok(());
+    };
+    hash_inline_meta(
+        cx,
+        (reached, slots),
+        inline,
+        mix,
+        (callee_idx, limit),
+        cycle_root,
+    )
+}
+
 fn hash_inline_meta(
     cx: &mut Context<'_>,
     (reached, slots): (&Reached, &dyn Slots),
