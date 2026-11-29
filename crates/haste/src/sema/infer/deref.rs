@@ -112,7 +112,13 @@ impl Infer<'_, '_> {
             let next = match self.out.derefs.contains_key(&(expr, step)) {
                 true => {
                     let Some((res, target)) = self.overloaded_deref(ty, Mut::Mut)? else {
-                        bail!("{} cannot be dereferenced mutably", self.show(ty))
+                        let shown = self.show(ty);
+                        return Err(self.diag_expr(
+                            crate::diag::DiagnosticKind::Borrow,
+                            Some(expr),
+                            format!("cannot borrow data in `{shown}` as mutable"),
+                            "cannot borrow as mutable",
+                        ));
                     };
                     self.out.derefs.insert((expr, step), res);
                     Some(target)
@@ -149,11 +155,20 @@ impl Infer<'_, '_> {
         let Some(Res::Fn(_, substs)) = self.out.operators.get(&expr).cloned() else {
             return Ok(());
         };
-        let Some(method) = self
-            .cx
-            .lang_item("index_mut")
-            .and_then(|of| self.cx.trait_member(of, "index_mut"))
-        else {
+        let Some(of) = self.cx.lang_item("index_mut") else {
+            bail!("core has no `IndexMut` trait")
+        };
+        let args = self.cx.types.substs(substs).to_vec();
+        if args.len() >= 2 && !self.select_or_prove(of, args[0], &args[1..2])? {
+            let shown = self.show(args[0]);
+            return Err(self.diag_expr(
+                crate::diag::DiagnosticKind::Borrow,
+                Some(expr),
+                format!("cannot borrow data in an index of `{shown}` as mutable"),
+                "cannot borrow as mutable",
+            ));
+        }
+        let Some(method) = self.cx.trait_member(of, "index_mut") else {
             bail!("core has no `IndexMut::index_mut`")
         };
         self.out.operators.insert(expr, Res::Fn(method, substs));

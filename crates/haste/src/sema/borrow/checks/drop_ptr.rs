@@ -476,7 +476,12 @@ impl Checker<'_, '_> {
             Expr::Method {
                 receiver, params, ..
             } => {
-                self.collect_drop_temp_subexprs(receiver, true, out);
+                let by_val = self.typed.autoderefs.get(&expr).copied().unwrap_or(0) == 0
+                    && matches!(self.typed.res.get(&expr), Some(crate::sema::infer::Res::Fn(item, _))
+                    if self.cx.signature(*item).ok().is_some_and(|sig| {
+                        matches!(sig.receiver, Some((crate::body::sig::SelfKind::Value, _)))
+                    }));
+                self.collect_drop_temp_subexprs(receiver, !by_val, out);
                 for a in self.body.list(params).to_vec() {
                     self.collect_drop_temp_subexprs(ExprId(a), true, out);
                 }

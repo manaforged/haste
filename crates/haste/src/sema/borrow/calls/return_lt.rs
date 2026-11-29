@@ -77,21 +77,22 @@ impl super::super::Checker<'_, '_> {
         }
     }
 
-    fn check_return_named_lt_against(
+    pub(super) fn check_return_named_lt_against(
         &mut self,
         expr: ExprId,
         src: &super::super::propagate::BorrowSource,
         req: &[&str],
         ret_mut_inner: Option<&[&str]>,
     ) -> Result<()> {
+        let expr_ty = self.expr_ty(expr);
         if self.closure_depth != 0
             || req.is_empty()
-            || src.env_only
+            || (src.env_only
+                && (expr_ty == crate::sema::ty::Ty::NONE || !self.ty_holds_borrow(expr_ty)))
             || !self.is_non_static_param(src.target)
         {
             return Ok(());
         }
-        let expr_ty = self.expr_ty(expr);
         let mut_ret_from_mut = ret_mut_inner.is_some()
             && self.is_mut_ref_ty(self.local_ty(src.target))
             && self.is_mut_ref_ty(expr_ty);
@@ -175,7 +176,10 @@ impl super::super::Checker<'_, '_> {
             return Ok(());
         }
         if self.ret_named_lts.is_empty() {
-            if !src.env_only
+            let expr_ty = self.expr_ty(expr);
+            let check_env = !src.env_only
+                || (expr_ty != crate::sema::ty::Ty::NONE && self.ty_holds_borrow(expr_ty));
+            if check_env
                 && self.is_non_static_param(src.target)
                 && !self.param_shares_ret_ty(src.target)
                 && self.ret_is_elided_impl_self()
@@ -221,91 +225,6 @@ impl super::super::Checker<'_, '_> {
         ))
     }
 
-    fn check_tuple_elem_lts(
-        &mut self,
-        sig: &crate::body::sig::Signature,
-        site: ExprId,
-        ty: TyId,
-        sources: &[BorrowSource],
-    ) -> Result<()> {
-        let mut elem_lts = Lifetimes::default();
-        collect_ty_lifetimes(&sig.body, self.src, ty, &mut elem_lts);
-        if elem_lts.named.is_empty() {
-            return Ok(());
-        }
-        for src in sources {
-            self.check_return_named_lt_against(site, src, &elem_lts.named, None)?;
-        }
-        Ok(())
-    }
-
-    fn check_tuple_sources_lts(
-        &mut self,
-        sig: &crate::body::sig::Signature,
-        site: ExprId,
-        ty: TyId,
-        ts: &super::super::propagate::TupleSources,
-    ) -> Result<()> {
-        match (sig.body.ty(ty), ts) {
-            (AstTy::Tuple(ret_elems), super::super::propagate::TupleSources::Tuple(elems)) => {
-                let ret_ids: Vec<TyId> = sig
-                    .body
-                    .list(*ret_elems)
-                    .iter()
-                    .copied()
-                    .map(TyId)
-                    .collect();
-                if elems.len() == ret_ids.len() {
-                    for (elem_ts, &t_id) in elems.iter().zip(&ret_ids) {
-                        self.check_tuple_sources_lts(sig, site, t_id, elem_ts)?;
-                    }
-                }
-                Ok(())
-            }
-            (_, super::super::propagate::TupleSources::Leaf { sources, .. }) => {
-                self.check_tuple_elem_lts(sig, site, ty, sources)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    pub(in super::super) fn check_return_tuple_named_lt(
-        &mut self,
-        expr: ExprId,
-        state: &super::super::State,
-    ) -> Result<()> {
-        if self.closure_depth != 0 || self.ret_named_lts.is_empty() {
-            return Ok(());
-        }
-        let Ok(sig) = self.cx.signature(self.item) else {
-            return Ok(());
-        };
-        let Some(ret_ast) = sig.ret else {
-            return Ok(());
-        };
-        let AstTy::Tuple(ret_elems) = *sig.body.ty(ret_ast) else {
-            return Ok(());
-        };
-        let ret_ids: Vec<TyId> = sig.body.list(ret_elems).iter().copied().map(TyId).collect();
-        if let Expr::Tuple(expr_elems) = *self.body.expr(expr) {
-            let expr_ids = self.body.list(expr_elems).to_vec();
-            if expr_ids.len() == ret_ids.len() {
-                for (&e_id, &t_id) in expr_ids.iter().zip(&ret_ids) {
-                    let elem_expr = ExprId(e_id);
-                    let sources = self.expr_borrow_sources(elem_expr, state);
-                    self.check_tuple_elem_lts(&sig, elem_expr, t_id, &sources)?;
-                }
-            }
-            return Ok(());
-        }
-        if let Some(local) = self.expr_plain_local(expr)
-            && let Some(ts) = state.tuple_elem_sources.get(&local).cloned()
-        {
-            self.check_tuple_sources_lts(&sig, expr, ret_ast, &ts)?;
-        }
-        Ok(())
-    }
-
     pub(in super::super) fn check_return_escape(
         &mut self,
         expr: ExprId,
@@ -324,6 +243,12 @@ impl super::super::Checker<'_, '_> {
                 ..
             } => Ok(()),
             Expr::Loop { .. } | Expr::Block { tail: None, .. } if had_cached => Ok(()),
+            Expr::Match(_, arms) if had_cached => {
+                for id in self.body.list(arms).to_vec() {
+                    self.check_return_tuple_named_lt(self.body.arms[id as usize].body, state)?;
+                }
+                Ok(())
+            }
             Expr::Paren(inner)
             | Expr::Block {
                 tail: Some(inner), ..
@@ -349,7 +274,7 @@ impl super::super::Checker<'_, '_> {
         }
     }
 
-    fn return_diag_site(&self, mut expr: ExprId) -> ExprId {
+    pub(super) fn return_diag_site(&self, mut expr: ExprId) -> ExprId {
         loop {
             match *self.body.expr(expr) {
                 Expr::Paren(inner)

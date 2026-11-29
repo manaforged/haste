@@ -76,7 +76,7 @@ impl Infer<'_, '_> {
             if matches!(self.cx.types.kind(step), Kind::Proj(_)) {
                 self.poly_fallback();
             }
-            if let Some(ty) = self.index_step(expr, step, at)? {
+            if let Some(ty) = self.index_step(expr, index, step, at)? {
                 if steps > 0 {
                     self.out.autoderefs.insert(expr, steps);
                 }
@@ -104,7 +104,13 @@ impl Infer<'_, '_> {
         }
     }
 
-    fn index_step(&mut self, expr: ExprId, step: Ty, at: Ty) -> Result<Option<Ty>> {
+    fn index_step(
+        &mut self,
+        expr: ExprId,
+        index: ExprId,
+        step: Ty,
+        mut at: Ty,
+    ) -> Result<Option<Ty>> {
         let usize_ty = self.cx.types.prim(Primitive::Usize);
         if let Kind::Array(element, _) | Kind::Slice(element) = *self.cx.types.kind(step)
             && matches!(
@@ -119,7 +125,22 @@ impl Infer<'_, '_> {
             bail!("core has no `Index` trait")
         };
         if !self.select_or_prove(of, step, &[at])? {
-            return Ok(None);
+            if let Kind::Ref(crate::sema::ty::Mut::Mut, inner) =
+                *self.cx.types.kind(self.resolve(at))
+            {
+                let shared = self
+                    .cx
+                    .types
+                    .intern(Kind::Ref(crate::sema::ty::Mut::Not, inner));
+                if self.select_or_prove(of, step, &[shared])? {
+                    self.coerce_expr(index, at, shared)?;
+                    at = shared;
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
         }
         let Some(method) = self.cx.trait_member(of, "index") else {
             bail!("`Index` has no `index`")

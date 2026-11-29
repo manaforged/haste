@@ -623,4 +623,50 @@ impl Checker<'_, '_> {
         }
         recv_sources
     }
+
+    pub(super) fn copied_recv_root(
+        &mut self,
+        call_expr: ExprId,
+        recv: ExprId,
+    ) -> (Option<u32>, bool) {
+        let peel_ref = !self.is_ref_ty(self.expr_ty(call_expr));
+        let mut cur = recv;
+        loop {
+            match *self.body.expr(cur) {
+                Expr::Paren(inner)
+                | Expr::Method {
+                    receiver: inner, ..
+                }
+                | Expr::Field(inner, _)
+                | Expr::TupleField(inner, _)
+                | Expr::Index(inner, _)
+                | Expr::Unary(crate::body::UnOp::Deref, inner)
+                | Expr::Try(inner) => cur = inner,
+                Expr::Ref {
+                    raw: false,
+                    expr: inner,
+                    ..
+                } if peel_ref => cur = inner,
+                _ => break,
+            }
+        }
+        let root = self.root_place(cur).map(|p| p.local);
+        let indirect = root.is_some_and(|r| {
+            let r_ty = self.local_ty(r);
+            cur == recv
+                || self.is_ref_ty(r_ty)
+                || self.ty_holds_closure(r_ty)
+                || self.ty_holds_borrow(r_ty)
+        });
+        (root, indirect)
+    }
+
+    pub(super) fn target_pointee_borrow_free(&mut self, target: u32) -> bool {
+        let target_ty = self.local_ty(target);
+        target_ty != Ty::NONE
+            && match *self.cx.types.kind(target_ty) {
+                Kind::Ref(_, inner) => self.ty_is_borrow_free(inner),
+                _ => self.ty_is_borrow_free(target_ty),
+            }
+    }
 }

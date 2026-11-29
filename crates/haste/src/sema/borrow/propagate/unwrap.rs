@@ -464,10 +464,8 @@ impl Checker<'_, '_> {
         state: &State,
         initial_targets: &[u32],
     ) -> Vec<BorrowSource> {
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut cur = super::unwrap_container_loans(sources, state, |s| {
-            initial_targets.contains(&s.target) && seen.insert(s.target)
-        });
+        let mut cur =
+            super::unwrap_container_loans(sources, state, |s| initial_targets.contains(&s.target));
         for _ in 0..8 {
             let mut grew = false;
             cur = super::unwrap_container_loans(cur, state, |s| {
@@ -477,8 +475,7 @@ impl Checker<'_, '_> {
                     && !self.is_closure_param(s.target)
                     && checks::is_temp_target(s.target).is_none()
                     && (self.ty_holds_borrow(s_ty) || self.ty_has_non_static_param(s_ty))
-                    && state.loans.iter().any(|l| l.holder == Some(s.target))
-                    && seen.insert(s.target);
+                    && state.loans.iter().any(|l| l.holder == Some(s.target));
                 grew |= should;
                 should
             });
@@ -683,7 +680,16 @@ impl Checker<'_, '_> {
                 return true;
             }
             return pointee.is_some_and(|p| {
-                (!unwrap && self.ty_is_borrow_free(p) && (call_owned || Some(s.target) == root))
+                (!unwrap
+                    && self.ty_is_borrow_free(p)
+                    && (call_owned
+                        || Some(s.target) == root
+                        || root.is_some_and(|r| {
+                            state
+                                .loans
+                                .iter()
+                                .any(|l| l.holder == Some(r) && l.target == s.target)
+                        })))
                     || (((unwrap && !self.is_ref_ty(call_ty)) || call_owned)
                         && !self.ty_holds_non_dyn_borrow(p))
             }) || self.can_unwrap_inner_static_param(s, call_ty, false);
@@ -691,6 +697,12 @@ impl Checker<'_, '_> {
         if checks::is_temp_target(s.target).is_some()
             || (Some(s.target) == root
                 && (!self.is_ref_ty(call_ty) || self.ty_holds_borrow(self.local_ty(s.target))))
+        {
+            return true;
+        }
+        if unwrap
+            && self.ty_holds_borrow(self.local_ty(s.target))
+            && state.loans.iter().any(|l| l.holder == Some(s.target))
         {
             return true;
         }
@@ -702,40 +714,6 @@ impl Checker<'_, '_> {
                 && self.ty_holds_borrow(self.local_ty(s.target))
                 && !held_by_other
         })
-    }
-
-    pub(super) fn copied_recv_root(
-        &mut self,
-        call_expr: ExprId,
-        recv: ExprId,
-    ) -> (Option<u32>, bool) {
-        let peel_ref = !self.is_ref_ty(self.expr_ty(call_expr));
-        let mut cur = recv;
-        loop {
-            match *self.body.expr(cur) {
-                Expr::Paren(inner)
-                | Expr::Method {
-                    receiver: inner, ..
-                }
-                | Expr::Field(inner, _)
-                | Expr::TupleField(inner, _)
-                | Expr::Index(inner, _)
-                | Expr::Unary(UnOp::Deref, inner)
-                | Expr::Try(inner) => cur = inner,
-                Expr::Ref {
-                    raw: false,
-                    expr: inner,
-                    ..
-                } if peel_ref => cur = inner,
-                _ => break,
-            }
-        }
-        let root = self.root_place(cur).map(|p| p.local);
-        let indirect = root.is_some_and(|r| {
-            let r_ty = self.local_ty(r);
-            cur == recv || self.is_ref_ty(r_ty) || self.ty_holds_closure(r_ty)
-        });
-        (root, indirect)
     }
 
     pub(super) fn finish_unwrapped_copied_sources(

@@ -314,12 +314,11 @@ impl<'a> Checker<'_, 'a> {
         ret_lts
     }
 
-    fn sig_fn_flags(&mut self, fn_item: ItemRef, sig: &Signature, ret_ty: Ty) -> SigFnFlags<'a> {
+    fn sig_fn_flags(&mut self, fn_item: ItemRef, sig: &Signature, _ret_ty: Ty) -> SigFnFlags<'a> {
         let fn_name = self.cx.name(fn_item);
         let is_iter_fn = self.is_iter_mod(fn_item);
         let is_owned_copy_fn = recv_is_by_ref(sig)
             && ((fn_name == "clone"
-                && !self.is_ref_ty(ret_ty)
                 && self
                     .cx
                     .owner_trait(fn_item)
@@ -690,8 +689,11 @@ impl<'a> Checker<'_, 'a> {
                         && !self.is_closure_param(s.target)
                         && state.loans.iter().any(|l| l.holder == Some(s.target))
                     {
+                        let item_free = self.target_pointee_borrow_free(s.target);
                         for l in state.loans.iter().filter(|l| l.holder == Some(s.target)) {
-                            out.push(BorrowSource::from_loan(l));
+                            let mut unwrapped = BorrowSource::from_loan(l);
+                            unwrapped.env_only |= item_free;
+                            out.push(unwrapped);
                         }
                         continue;
                     }

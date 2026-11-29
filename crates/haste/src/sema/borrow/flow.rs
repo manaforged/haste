@@ -287,7 +287,7 @@ impl Checker<'_, '_> {
                     return Err(self.does_not_live_long_enough(Some(tail), src.target));
                 }
             }
-            if value_used && !tail_srcs.is_empty() && !is_const {
+            if value_used && !is_const {
                 self.temp_sources.insert(expr_id, tail_srcs);
             }
         }
@@ -360,7 +360,7 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        if value_used && !out_sources.is_empty() {
+        if value_used {
             self.temp_sources.insert(expr_id, out_sources);
         }
         merge_branch(state, &then_state, &else_state);
@@ -747,7 +747,7 @@ impl Checker<'_, '_> {
                     drop_temps,
                     &mut exit_cond_states,
                     &loop_locals,
-                    outer_live,
+                    &loop_live,
                     loop_depth,
                 )?
                 else {

@@ -286,9 +286,16 @@ impl Infer<'_, '_> {
     }
 
     fn slice_element(&mut self, pat: PatId, ty: Ty, given: usize, rest: bool) -> Result<Ty> {
+        let ty = self.resolve(ty);
         let (element, len) = match *self.cx.types.kind(ty) {
             Kind::Slice(element) => return Ok(element),
             Kind::Array(element, len) => (element, len),
+            Kind::Var(_) if !rest => {
+                let element = self.fresh(Kind::Var);
+                let array = self.cx.types.array(element, given as u64);
+                self.unify(ty, array)?;
+                return Ok(element);
+            }
             _ => {
                 return Err(self.diag_pat(
                     DiagnosticKind::Type,
