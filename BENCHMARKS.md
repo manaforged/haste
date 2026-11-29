@@ -77,15 +77,15 @@ Compared against stock `rustc 1.99.1` with `-C opt-level=3 -C target-cpu=native 
 | Workload | `haste --release` (cyc) | Stock `rustc` full-LTO (cyc) | `haste / rustc` (`<1.00x` = faster) | Binary size (`haste` / `rustc`) | Cold compile (`haste` / `rustc`) | Output |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `bench_inspect` | 314.2M | 354.4M | **0.89x** | 88 KB / 375 KB | 0.26 s / 1.42 s | exact match |
-| `json_regex` (`serde_json` + `regex`) | 61.9M | 56.5M | 1.10x | 1.69 MB / 2.06 MB | 6.89 s / 10.09 s | exact match |
-| `pulldown-cmark` (1 MB markdown) | 21.8M | 17.8M | 1.22x | 708 KB / 915 KB | 3.61 s / 4.62 s | exact HTML match (1.17 MB) |
+| `json_regex` (`serde_json` + `regex`) | 59.1M | 56.5M | 1.05x | 1.69 MB / 2.06 MB | 6.89 s / 10.09 s | exact match |
+| `pulldown-cmark` (1 MB markdown) | 20.0M | 17.3M | 1.16x | 707 KB / 915 KB | 3.61 s / 4.62 s | exact HTML match (1.17 MB) |
 | `tokio_rt` | 286.9M | 227.0M | 1.26x | 540 KB / 606 KB | 3.40 s / 4.89 s | exact match |
 
 ## Upstream `rust-lang/rust` UI suite (`scripts/rustc-ui.sh`, macOS ARM64)
 
 - `scripts/rustc-ui.sh --borrowck`: **329 / 344 (95.6%)** of the filtered `Ran` subset emit `error[borrow]:` (**308 / 344**, `89.5%`, match a `src/{main,lib}.rs` span line against an expected `//~ ERROR` annotation, checking first match).
 - Differential fuzzing (`scripts/fuzz.sh 0 500`): **500 / 500** seeds agree across JIT, `--release` AOT, and `rustc` (`0` divergences).
-- Self-hosting (`haste build --no-default-features --bin haste`, default parallel `-j N`): debug Stage 1 -> Stage 2 -> Stage 3 produces **bit-for-bit identical** `stage2` and `stage3` binaries (`50,812,544` B, `360,146` reached functions); `--release` Stage 1 -> Stage 2 -> Stage 3 builds `360,399` functions (`32,916,128` B) with Stage 2 passing `tests/diff` byte-identically in both debug and `--release` modes.
+- Self-hosting (`haste build --no-default-features --bin haste`, default parallel `-j N`): debug Stage 1 -> Stage 2 -> Stage 3 produces **bit-for-bit identical** `stage2` and `stage3` binaries (`50,812,544` B, `360,146` reached functions); `--release` Stage 1 -> Stage 2 -> Stage 3 produces **bit-for-bit identical** `stage2` and `stage3` binaries (`33,004,608` B, `360,420` reached functions; Stage 2 builds Stage 3 in `279.1 s` vs `261.2 s` for `rustc`-built Stage 1) with Stage 3 passing `tests/diff --release` byte-identically.
 - `scripts/rustc-ui.sh --all` (pass suite, JIT mode): **3,820 / 4,168 (91.7%)** of the filtered `Ran` subset pass after skipping files with `#![feature(`, `aux-build`, `compile-flags`, `revisions`, `only-`/`ignore-`, `edition:2015`, external `extern crate`, `//@ check-pass`/`//@ build-pass` files without `fn main(` (unless marked `//@ run-pass`), or failures under `rustc --edition=2021`. This count includes `//@ check-pass` and `//@ build-pass` build checks containing `fn main(` alongside `//@ run-pass` tests, and was run in JIT mode (`--aot` is not enabled by default).
 
 ## Crate compatibility
