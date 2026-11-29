@@ -48,29 +48,44 @@ The compute tables below show baseline-subtracted `net` times (`scripts/bench.sh
 
 In `--release` AOT builds (`haste --release build -o`), bounds, divide-by-zero, and signed `MIN / -1` division-overflow checks lower to hardware traps unless `catch_unwind` or `std::thread::{spawn, spawn_unchecked, spawn_scoped, scope}` is reached (`haste --release test` and JIT always keep unwinding enabled, and integer `+`/`-`/`*` wrap in `--release`).
 
-### Linux x86-64 (`rustc 1.99.1`, empty-main baseline: 0.2 ms across all three)
+### Linux x86-64 (`rustc 1.99.1`, paired `perf stat -r 5`)
+
+`haste --release` targets host CPU features by default (`Features::host()`, x86-64-v3 on Zen 5; set `HASTE_X64_BASELINE=1` for baseline SSE2), so the apples-to-apples column is `rustc -O3 -C target-cpu=native -C panic=abort -C codegen-units=1`. `fp_iter` emits strictly IEEE-754 arithmetic (no FMA contraction or float reassociation, exact `f64::to_bits()` match) and `sieve`/`scan` keep all bounds checks.
+
+| Workload | `haste --release` (cyc / ms) | `rustc -O3` SSE2 (cyc / ms) | `rustc -O3 native+abort+cgu=1` (cyc / ms) | `haste / matched` (`<1.00x` = faster) | Output |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `sha256` (2M blocks) | 1,230M / 226 ms | 1,553M / 285 ms | 1,349M / 247 ms | **0.91x** | exact match (`2980548810864065682`) |
+| `sieve` (20x 4M primes) | 244M / 46 ms | 354M / 66 ms | 275M / 52 ms | **0.89x** | exact match (`10840522878760`) |
+| `sort` (8x 500k quicksort + bsearch) | 1,043M / 192 ms | 1,088M / 200 ms | 1,014M / 187 ms | 1.03x | exact match (`1823227901928002215`) |
+| `scan` (1200x JSON byte scanner) | 403M / 75 ms | 592M / 109 ms | 462–524M / 86–97 ms | **0.77x–0.87x** | exact match (`2400205310288`) |
+| `fp_iter` (4096x f64 generic iterator) | 550M / 103 ms | 855M / 161 ms | 840M / 156 ms | **0.65x** | exact match (`4733336957083238967`) |
+
+### macOS ARM64 (`rustc 1.98.1`, baseline-subtracted median of 5)
 
 | Workload | `haste --release` (net) | `rustc -O3` (net) | `haste / rustc -O3` (`<1.00x` = faster) | `rustc -O3 native+abort` (net) | `haste / matched` (`<1.00x` = faster) | Output |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `sha256` (2M blocks) | 229 ms | 289 ms | **0.79x** | 253 ms | **0.90x** | exact match (`2980548810864065682`) |
-| `sieve` (20x 4M primes) | 44.7 ms | 65.3 ms | **0.68x** | 51.6 ms | **0.87x** | exact match (`10840522878760`) |
-| `sort` (8x 500k quicksort + bsearch) | 186 ms | 188 ms | **0.99x** | 189 ms | **0.99x** | exact match (`1823227901928002215`) |
-| `scan` (1200x JSON byte scanner) | 66.9 ms | 76.8 ms | **0.87x** | 77.3 ms | **0.87x** | exact match (`2400205310288`) |
-| `fp_iter` (4096x f64 generic iterator) | 164 ms | 161 ms | 1.02x | 164 ms | **1.00x** | exact match (`4733336957083238967`) |
+| `sha256` (2M blocks) | 274 ms | 296 ms | **0.93x** | 298 ms | **0.92x** | exact match (`2980548810864065682`) |
+| `sieve` (20x 4M primes) | 62.4 ms | 82.6 ms | **0.76x** | 84.0 ms | **0.74x** | exact match (`10840522878760`) |
+| `sort` (8x 500k quicksort + bsearch) | 184 ms | 186 ms | **0.99x** | 186 ms | **0.99x** | exact match (`1823227901928002215`) |
+| `scan` (1200x JSON byte scanner) | 99.4 ms | 103 ms | **0.97x** | 105 ms | **0.95x** | exact match (`2400205310288`) |
+| `fp_iter` (4096x f64 generic iterator) | 140 ms | 165 ms | **0.85x** | 167 ms | **0.84x** | exact match (`4733336957083238967`) |
 
-### macOS ARM64 (`rustc 1.98.1`, empty-main baseline: `haste` 1.6 ms, `-O3` 3.8 ms, matched 3.2 ms)
+### Multi-crate and upstream binaries vs full-LTO `rustc` (Linux x86-64, paired `perf stat -r 5`)
 
-| Workload | `haste --release` (net) | `rustc -O3` (net) | `haste / rustc -O3` (`<1.00x` = faster) | `rustc -O3 native+abort` (net) | `haste / matched` (`<1.00x` = faster) | Output |
+Compared against stock `rustc 1.99.1` with `-C opt-level=3 -C target-cpu=native -C panic=abort -C codegen-units=1 -C lto=fat`:
+
+| Workload | `haste --release` (cyc) | Stock `rustc` full-LTO (cyc) | `haste / rustc` (`<1.00x` = faster) | Binary size (`haste` / `rustc`) | Cold compile (`haste` / `rustc`) | Output |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `sha256` (2M blocks) | 282 ms | 290 ms | **0.97x** | 291 ms | **0.97x** | exact match (`2980548810864065682`) |
-| `sieve` (20x 4M primes) | 61.8 ms | 81.1 ms | **0.76x** | 81.6 ms | **0.76x** | exact match (`10840522878760`) |
-| `sort` (8x 500k quicksort + bsearch) | 180 ms | 182 ms | **0.99x** | 181 ms | **1.00x** | exact match (`1823227901928002215`) |
-| `scan` (1200x JSON byte scanner) | 106 ms | 101 ms | 1.05x | 104 ms | 1.02x | exact match (`2400205310288`) |
-| `fp_iter` (4096x f64 generic iterator) | 135 ms | 162 ms | **0.83x** | 163 ms | **0.83x** | exact match (`4733336957083238967`) |
+| `bench_inspect` | 314.2M | 354.4M | **0.89x** | 88 KB / 375 KB | 0.26 s / 1.42 s | exact match |
+| `json_regex` (`serde_json` + `regex`) | 61.9M | 56.5M | 1.10x | 1.69 MB / 2.06 MB | 6.89 s / 10.09 s | exact match |
+| `pulldown-cmark` (1 MB markdown) | 21.8M | 17.8M | 1.22x | 708 KB / 915 KB | 3.61 s / 4.62 s | exact HTML match (1.17 MB) |
+| `tokio_rt` | 286.9M | 227.0M | 1.26x | 540 KB / 606 KB | 3.40 s / 4.89 s | exact match |
 
 ## Upstream `rust-lang/rust` UI suite (`scripts/rustc-ui.sh`, macOS ARM64)
 
-- `scripts/rustc-ui.sh --borrowck`: **292 / 344 (84.9%)** of the filtered `Ran` subset emit `error[borrow]:` (**276 / 344**, `80.2%`, match a `src/{main,lib}.rs` span line against an expected `//~ ERROR` annotation, checking first match).
+- `scripts/rustc-ui.sh --borrowck`: **329 / 344 (95.6%)** of the filtered `Ran` subset emit `error[borrow]:` (**308 / 344**, `89.5%`, match a `src/{main,lib}.rs` span line against an expected `//~ ERROR` annotation, checking first match).
+- Differential fuzzing (`scripts/fuzz.sh 0 500`): **500 / 500** seeds agree across JIT, `--release` AOT, and `rustc` (`0` divergences).
+- Self-hosting (`haste build --no-default-features --bin haste`, default parallel `-j N`): debug Stage 1 -> Stage 2 -> Stage 3 produces **bit-for-bit identical** `stage2` and `stage3` binaries (`50,812,544` B, `360,146` reached functions); `--release` Stage 1 -> Stage 2 -> Stage 3 builds `360,399` functions (`32,916,128` B) with Stage 2 passing `tests/diff` byte-identically in both debug and `--release` modes.
 - `scripts/rustc-ui.sh --all` (pass suite, JIT mode): **3,820 / 4,168 (91.7%)** of the filtered `Ran` subset pass after skipping files with `#![feature(`, `aux-build`, `compile-flags`, `revisions`, `only-`/`ignore-`, `edition:2015`, external `extern crate`, `//@ check-pass`/`//@ build-pass` files without `fn main(` (unless marked `//@ run-pass`), or failures under `rustc --edition=2021`. This count includes `//@ check-pass` and `//@ build-pass` build checks containing `fn main(` alongside `//@ run-pass` tests, and was run in JIT mode (`--aot` is not enabled by default).
 
 ## Crate compatibility
@@ -86,6 +101,8 @@ In `--release` AOT builds (`haste --release build -o`), bounds, divide-by-zero, 
 | Procedural macros (`derive`, attribute, function-like) | Supported (JIT + AOT) | `tests/proc-macro`, `tests/probes/pc` |
 | `rusqlite` (`0.32`, `bundled` C `libsqlite3.a`) | Supported (JIT + host-local Unix AOT) | Verified in external test crate (not bundled in `tests/probes/`); links cached `$HASTE_HOME/native/*.so` shared helper via `CC -shared` |
 | `prost` (`0.13`), `uuid` (`1.x`), `chrono` (`0.4`) | Supported (JIT + AOT) | Verified in external test crates (not bundled in `tests/probes/`) |
+| `pulldown-cmark`, `hyperfine`, `ripgrep` | Supported (`--release` AOT) | Verified on unmodified upstream checkouts (`hyperfine` and `ripgrep` bit-for-bit identical across `-j 1` and `-j N`) |
+| `rust-analyzer` (`-p intern`, `-p cfg`, `-p base-db`) | Supported (`check`) | `intern` (1,123 fns), `cfg` (1,183 fns), and `base-db` (6,431 fns) check with 0 errors |
 | Crates bundling static C archives (`lib*.a`, e.g. `rusqlite` `bundled`, `tikv-jemalloc-sys`) | JIT + host-local Unix AOT (`build -o`); cross-target AOT errors | Host-local `$HASTE_HOME/native/` shared helper (not standalone); see [README.md#limits](README.md#limits) |
 | `reqwest` / `openssl-sys` | Untested | Not covered in `tests/probes` |
 | Nightly `#![feature(...)]` crates | Unsupported | Stable syntax and stdlib only |
