@@ -352,16 +352,7 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
     [64_u16, 56, spec.phnum as u16, 64, spec.shnum, spec.shstrndx]
         .into_iter()
         .for_each(|v| out.u16(v));
-    write_phdr(
-        out,
-        6,
-        4,
-        64,
-        ELF_BASE + 64,
-        spec.phnum * 56,
-        spec.phnum * 56,
-        8,
-    );
+    write_phdr(out, 6, 4, 64, ELF_BASE + 64, spec.phnum * 56, spec.phnum * 56, 8);
     write_phdr(
         out,
         3,
@@ -396,6 +387,7 @@ fn write_ro_prefix(out: &mut Buf, spec: &HeaderSpec<'_>, got_va: impl Fn(usize) 
         spec.dyn_seg.1,
         8,
     );
+    write_phdr(out, 0x6474_E551, 6, 0, 0, 0, 0, 16);
     if spec.tls_seg.2 != 0 {
         write_phdr(
             out,
@@ -663,7 +655,7 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
         1 + plan.imports.len() + exports.len(),
     );
     let (tls, unwind_tls, thread_tls, frame_tls) = elf_tls_addrs(arch, &plan, exe.thread_slots);
-    let phnum = if tls == 0 { 6 } else { 7 };
+    let phnum = if tls == 0 { 7 } else { 8 };
     let interp_off = 64 + phnum * 56;
     let hash_off = (interp_off + interp.len()).next_multiple_of(8);
     let dynsym_off = (hash_off + (2 + tables.buckets.len() + nsyms) * 4).next_multiple_of(8);
