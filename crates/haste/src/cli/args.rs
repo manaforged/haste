@@ -10,7 +10,7 @@ use super::help::{HelpTopic, help_text, version_string};
 const TOP_COMMANDS: [(Command, &str); 3] = [
     (Command::Serve(ServeAction::Run), "serve"),
     (Command::Prep, "prep"),
-    (Command::Clean, "clean"),
+    (Command::Clean { all: false }, "clean"),
 ];
 
 pub(super) fn usage() -> String {
@@ -21,7 +21,7 @@ pub(super) fn usage() -> String {
         .chain(
             TOP_COMMANDS
                 .into_iter()
-                .filter(|(cmd, _)| !matches!(cmd, Command::Clean))
+                .filter(|(cmd, _)| !matches!(cmd, Command::Clean { .. }))
                 .map(|(_, name)| name),
         )
         .collect();
@@ -31,7 +31,7 @@ pub(super) fn usage() -> String {
         .map(|(_, name)| name)
         .collect();
     format!(
-        "usage: haste [-p PKG] [--workspace] [--lib] [--bins] [--bin NAME | --example NAME] [--tests] [--all-targets] [-F FEATURES] [--all-features] [--no-default-features] [--manifest-path PATH] [--locked] [--offline] [--frozen] [--color WHEN] [--no-run] [--ignored] [--include-ignored] [--target TRIPLE] [-j|--jobs N] [--release | --profile NAME] [--message-format FMT] [-q|--quiet] [--daemon] [--prepared] [--prep-wait MS] [--perf-map] [--watch] [--stats-json PATH] [-o PATH] {} [PATH] [--] [ARGS...]\n       haste serve status [PATH]\n       haste serve stop [PATH | --all]\n       haste clean\n       haste [-j|--jobs N] debug {} PATH [CRATE]\n       haste [--release] debug code PATH DIR\n       haste -V|--version | -h|--help",
+        "usage: haste [-p PKG] [--workspace] [--lib] [--bins] [--bin NAME | --example NAME] [--tests] [--all-targets] [-F FEATURES] [--all-features] [--no-default-features] [--manifest-path PATH] [--locked] [--offline] [--frozen] [--color WHEN] [--no-run] [--ignored] [--include-ignored] [--target TRIPLE] [-j|--jobs N] [--release | --profile NAME] [--message-format FMT] [-q|--quiet] [--daemon] [--prepared] [--prep-wait MS] [--perf-map] [--watch] [--stats-json PATH] [-o PATH] {} [PATH] [--] [ARGS...]\n       haste serve status [PATH]\n       haste serve stop [PATH | --all]\n       haste clean [PATH | --all]\n       haste [-j|--jobs N] debug {} PATH [CRATE]\n       haste [--release] debug code PATH DIR\n       haste -V|--version | -h|--help",
         modes.join("|"),
         queries.join("|"),
     )
@@ -49,7 +49,7 @@ pub(super) enum Command {
     Request(Request),
     Serve(ServeAction),
     Prep,
-    Clean,
+    Clean { all: bool },
     Debug(Query),
 }
 
@@ -305,29 +305,20 @@ fn apply_value_flag<I: Iterator<Item = std::ffi::OsString>>(
     eq_val: Option<&str>,
 ) -> Result<bool> {
     match name {
-        "-p" | "--package" => {
-            opts.selection.packages.push(take_non_empty(
-                args,
-                eq_val,
-                "--package takes a package name",
-            )?);
-        }
-        "--bin" => {
-            opts.selection.bin = Some(take_non_empty(args, eq_val, "--bin takes a binary name")?);
-        }
-        "--example" => {
-            opts.selection.example = Some(take_non_empty(
-                args,
-                eq_val,
-                "--example takes an example name",
-            )?);
-        }
-        "--test" => {
-            opts.selection.test = Some(take_non_empty(
-                args,
-                eq_val,
-                "--test takes a test target name",
-            )?);
+        "-p" | "--package" | "--bin" | "--example" | "--test" => {
+            let (dest, msg) = match name {
+                "-p" | "--package" => (
+                    &mut opts.selection.packages,
+                    "--package takes a package name",
+                ),
+                "--bin" => (&mut opts.selection.bin, "--bin takes a binary name"),
+                "--example" => (
+                    &mut opts.selection.example,
+                    "--example takes an example name",
+                ),
+                _ => (&mut opts.selection.test, "--test takes a test target name"),
+            };
+            dest.push(take_non_empty(args, eq_val, msg)?);
         }
         "-F" | "--features" => {
             let list = take_str(args, eq_val, "--features takes a feature list")?;
@@ -425,12 +416,14 @@ fn take_path<I: Iterator<Item = std::ffi::OsString>>(
 ) -> Result<(PathBuf, bool)> {
     match command {
         Command::Serve(ServeAction::Status | ServeAction::Stop { .. })
+        | Command::Clean { .. }
         | Command::Request(_)
         | Command::Serve(ServeAction::Run)
         | Command::Prep => {
             let default_path = if matches!(
                 command,
                 Command::Serve(ServeAction::Status | ServeAction::Stop { .. })
+                    | Command::Clean { .. }
             ) {
                 ""
             } else {
@@ -451,9 +444,12 @@ fn validate_command_opts(command: Command, opts: &ParsedOpts) -> Result<Command>
         Command::Serve(ServeAction::Stop { .. }) => Command::Serve(ServeAction::Stop {
             all: opts.all_daemons,
         }),
+        Command::Clean { .. } => Command::Clean {
+            all: opts.all_daemons,
+        },
         other => {
             if opts.all_daemons {
-                anyhow::bail!("--all is only supported with `haste serve stop`");
+                anyhow::bail!("--all is only supported with `haste serve stop` and `haste clean`");
             }
             other
         }
@@ -474,6 +470,14 @@ fn validate_command_opts(command: Command, opts: &ParsedOpts) -> Result<Command>
             "--target {} is only supported with `haste build -o`",
             effective_target.triple
         );
+    }
+    if (matches!(command, Command::Request(Request::Run))
+        || (matches!(command, Command::Request(Request::Build)) && opts.out.is_some()))
+        && (opts.selection.bin.len() > 1
+            || opts.selection.example.len() > 1
+            || (!opts.selection.bin.is_empty() && !opts.selection.example.is_empty()))
+    {
+        anyhow::bail!("cannot select multiple binary or example targets when running or linking");
     }
     if opts.watch && !matches!(command, Command::Request(Request::Run)) {
         anyhow::bail!("--watch is only supported with `haste run`");
@@ -504,6 +508,7 @@ fn build_config(command: Command, opts: &ParsedOpts) -> crate::config::Config {
     cfg.no_run = opts.no_run;
     cfg.test_mode = matches!(command, Command::Request(Request::Test))
         || opts.selection.tests
+        || !opts.selection.test.is_empty()
         || opts.selection.all_targets
         || (matches!(command, Command::Serve(ServeAction::Run))
             && crate::env_flag("HASTE_SERVE_TEST"));
@@ -538,17 +543,6 @@ fn parse_args_raw(
     if let Some(meta) = consume_options(&mut args, &mut opts)? {
         return Ok(Err(meta.with_command(command)));
     }
-    if matches!(command, Command::Clean) {
-        if args.peek().is_some() {
-            anyhow::bail!("{}", usage());
-        }
-        let command = validate_command_opts(command, &opts)?;
-        let cfg = build_config(command, &opts);
-        return Ok(Ok((
-            (command, PathBuf::new(), Vec::new(), None, None, cfg),
-            opts,
-        )));
-    }
     let (path, explicit_path) = take_path(command, &mut args, opts.manifest_path.is_some())?;
     if !matches!(command, Command::Debug(_))
         && let Some(meta) = consume_options(&mut args, &mut opts)?
@@ -562,6 +556,12 @@ fn parse_args_raw(
         Some(manifest) => manifest_workspace_dir(manifest),
         None => path,
     };
+    if matches!(command, Command::Clean { .. })
+        && opts.all_daemons
+        && (explicit_path || opts.manifest_path.is_some())
+    {
+        anyhow::bail!("cannot pass both a path and `--all`");
+    }
     let command = validate_command_opts(command, &opts)?;
     let rest = collect_rest(args)?;
     let (stats_json, out) = (opts.stats.clone(), opts.out.clone());
@@ -762,10 +762,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_multiple_package_flags_in_order() {
-        let ((_, _, _, _, _, cfg), _) = parse_strs(&["check", "-p", "a", "-p", "b", "--package=c"])
-            .expect("valid")
-            .expect("not meta");
-        assert_eq!(cfg.selection.packages, vec!["a", "b", "c"]);
+    fn parses_repeated_target_and_package_flags_and_enables_test_mode() {
+        let cfg = |a: &[&str]| parse_strs(a).expect("valid").expect("not meta").0.5;
+        assert_eq!(
+            cfg(&["check", "-p", "a", "-p", "b", "--package=c"])
+                .selection
+                .packages,
+            vec!["a", "b", "c"]
+        );
+        let check_test = cfg(&["check", "--test", "payments"]);
+        assert!(check_test.test_mode && check_test.selection.test == vec!["payments"]);
+        let multi = cfg(&[
+            "test", "--test", "payments", "--test", "receipts", "--bin", "a", "--bin=b",
+        ]);
+        assert_eq!(multi.selection.test, vec!["payments", "receipts"]);
+        assert_eq!(multi.selection.bin, vec!["a", "b"]);
+        assert!(parse_strs(&["run", "--bin", "a", "--bin", "b"]).is_err());
+    }
+
+    #[test]
+    fn clean_parses_workspace_path_and_all_flag() {
+        let clean = |a: &[&str]| {
+            let ((cmd, path, _, _, _, _), _) = parse_strs(a).expect("valid").expect("not meta");
+            (cmd, path)
+        };
+        let (cmd, path) = clean(&["clean"]);
+        assert!(matches!(cmd, Command::Clean { all: false }) && path.as_os_str().is_empty());
+        let (cmd, path) = clean(&["clean", "examples/hello"]);
+        assert!(
+            matches!(cmd, Command::Clean { all: false }) && path == PathBuf::from("examples/hello")
+        );
+        let (cmd, path) = clean(&["clean", "--all"]);
+        assert!(matches!(cmd, Command::Clean { all: true }) && path.as_os_str().is_empty());
+        assert!(parse_strs(&["clean", "--all", "examples/hello"]).is_err());
     }
 }

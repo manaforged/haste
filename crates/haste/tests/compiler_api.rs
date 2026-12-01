@@ -79,20 +79,7 @@ fn compiler_api_checks_runs_tests_and_emits_standalone_executable() {
         "api",
         "e2e",
         "api_fixture",
-        r#"
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("exit42") {
-        std::process::exit(42);
-    }
-    println!("api-ok:{:?}", args);
-}
-
-#[test]
-fn sanity_math() {
-    assert_eq!(6 * 7, 42);
-}
-"#,
+        "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    if args.get(1).map(String::as_str) == Some(\"exit42\") { std::process::exit(42); }\n    println!(\"api-ok:{:?}\", args);\n}\n#[test]\nfn sanity_math() { assert_eq!(6 * 7, 42); }\n",
     );
 
     let compiler = Compiler::builder().jobs(2).build().expect("valid compiler");
@@ -124,8 +111,7 @@ fn sanity_math() {
         .expect("run emitted binary");
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
-    assert!(stdout.contains("api-ok:"));
-    assert!(stdout.contains("\"hello\""));
+    assert!(stdout.contains("api-ok:") && stdout.contains("\"hello\""));
 }
 
 #[test]
@@ -134,17 +120,7 @@ fn cli_run_isolates_argv_and_test_prints_panic_stderr() {
         "cli",
         "argv_panic",
         "cli_argv_panic",
-        r#"
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    println!("ARGS={}", args[1..].join("|"));
-}
-
-#[test]
-fn failing_assertion_reports_message() {
-    assert_eq!(2 + 2, 5, "custom_panic_marker_8472");
-}
-"#,
+        "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    println!(\"ARGS={}\", args[1..].join(\"|\"));\n}\n#[test]\nfn failing_assertion_reports_message() { assert_eq!(2 + 2, 5, \"custom_panic_marker_8472\"); }\n",
     );
     let haste = env!("CARGO_BIN_EXE_haste");
 
@@ -159,8 +135,12 @@ fn failing_assertion_reports_message() {
         "stderr: {}",
         String::from_utf8_lossy(&run_out.stderr)
     );
-    let stdout = String::from_utf8(run_out.stdout).expect("utf8 stdout");
-    assert_eq!(stdout.trim(), "ARGS=--release|alpha|beta");
+    assert_eq!(
+        String::from_utf8(run_out.stdout)
+            .expect("utf8 stdout")
+            .trim(),
+        "ARGS=--release|alpha|beta"
+    );
 
     let test_out = Command::new(haste)
         .args(["test"])
@@ -195,12 +175,7 @@ fn cli_daemon_is_opt_in_and_serve_status_stop_controls_lifecycle() {
         "cli",
         "daemon",
         "cli_daemon_probe",
-        r#"
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    println!("DAEMON_ARGS={}", args[1..].join(","));
-}
-"#,
+        "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n    println!(\"DAEMON_ARGS={}\", args[1..].join(\",\"));\n}\n",
     );
     let haste = env!("CARGO_BIN_EXE_haste");
 
@@ -354,64 +329,27 @@ fn runtime_unwind_abort_and_lazy_jit_close_fds() {
         haste,
         "extern-c-panic",
         "extern_c_panic",
-        r#"
-use std::panic::catch_unwind;
-extern "C" fn cb() { panic!("in C abi"); }
-fn main() {
-    println!("before");
-    let r = catch_unwind(|| cb());
-    println!("survived {}", r.is_err());
-}
-"#,
+        "use std::panic::catch_unwind;\nextern \"C\" fn cb() { panic!(\"in C abi\"); }\nfn main() {\n    println!(\"before\");\n    let r = catch_unwind(|| cb());\n    println!(\"survived {}\", r.is_err());\n}\n",
     );
     assert_aborts_jit_and_aot(
         haste,
         "double-panic",
         "double_panic",
-        r#"
-use std::panic::catch_unwind;
-struct Bomb;
-impl Drop for Bomb { fn drop(&mut self) { panic!("second"); } }
-fn main() {
-    println!("before");
-    let r = catch_unwind(|| { let _b = Bomb; panic!("first"); });
-    println!("survived {}", r.is_err());
-}
-"#,
+        "use std::panic::catch_unwind;\nstruct Bomb;\nimpl Drop for Bomb { fn drop(&mut self) { panic!(\"second\"); } }\nfn main() {\n    println!(\"before\");\n    let r = catch_unwind(|| { let _b = Bomb; panic!(\"first\"); });\n    println!(\"survived {}\", r.is_err());\n}\n",
     );
 
     assert_aborts_jit_and_aot(
         haste,
         "extern-c-tls-panic",
         "extern_c_tls_panic",
-        r#"
-use std::panic::catch_unwind;
-thread_local! { static TL: u64 = panic!("tls init in extern C"); }
-#[inline(never)] fn slow() -> u64 { std::hint::black_box(7) }
-extern "C" fn cb(flag: bool) -> u64 {
-    let x = TL.with(|v| *v);
-    if flag { x + slow() } else { x }
-}
-fn main() {
-    println!("before");
-    let r = catch_unwind(|| cb(std::hint::black_box(false)));
-    println!("survived {}", r.is_err());
-}
-"#,
+        "use std::panic::catch_unwind;\nthread_local! { static TL: u64 = panic!(\"tls init in extern C\"); }\n#[inline(never)] fn slow() -> u64 { std::hint::black_box(7) }\nextern \"C\" fn cb(flag: bool) -> u64 {\n    let x = TL.with(|v| *v);\n    if flag { x + slow() } else { x }\n}\nfn main() {\n    println!(\"before\");\n    let r = catch_unwind(|| cb(std::hint::black_box(false)));\n    println!(\"survived {}\", r.is_err());\n}\n",
     );
 
     let cunwind = FixtureDir::write_crate(
         "haste-rt",
         "extern-cunwind-ok",
         "extern_cunwind_ok",
-        r#"
-use std::panic::catch_unwind;
-extern "C-unwind" fn cb() { panic!("in C-unwind"); }
-fn main() {
-    let r = catch_unwind(|| cb());
-    println!("caught {}", r.is_err());
-}
-"#,
+        "use std::panic::catch_unwind;\nextern \"C-unwind\" fn cb() { panic!(\"in C-unwind\"); }\nfn main() {\n    let r = catch_unwind(|| cb());\n    println!(\"caught {}\", r.is_err());\n}\n",
     );
     let cu_jit = Command::new(haste)
         .args(["run"])
@@ -432,20 +370,7 @@ fn main() {
         "haste-rt",
         "dict-drop-rest",
         "dict_drop_rest",
-        r#"
-struct D(u32);
-impl Drop for D {
-    fn drop(&mut self) {
-        println!("drop {}", self.0);
-        if self.0 == 0 { panic!("d0"); }
-    }
-}
-fn run_arr<T>(a: [T; 3]) { drop(a); }
-fn main() {
-    let r = std::panic::catch_unwind(|| run_arr([D(0), D(1), D(2)]));
-    println!("caught {}", r.is_err());
-}
-"#,
+        "struct D(u32);\nimpl Drop for D {\n    fn drop(&mut self) {\n        println!(\"drop {}\", self.0);\n        if self.0 == 0 { panic!(\"d0\"); }\n    }\n}\nfn run_arr<T>(a: [T; 3]) { drop(a); }\nfn main() {\n    let r = std::panic::catch_unwind(|| run_arr([D(0), D(1), D(2)]));\n    println!(\"caught {}\", r.is_err());\n}\n",
     );
     let dd_out = Command::new(haste)
         .env("HASTE_DICT_MIN_BYTES", "0")
@@ -471,18 +396,7 @@ fn main() {
         "haste-rt",
         "close-fds",
         "close_fds",
-        r#"
-extern "C" { fn close(fd: i32) -> i32; }
-#[inline(never)] fn late(x: u32) -> u32 { x + 1 }
-fn main() {
-    let mut fd = 3;
-    while fd < 256 {
-        unsafe { close(fd); }
-        fd += 1;
-    }
-    println!("{}", late(41));
-}
-"#,
+        "extern \"C\" { fn close(fd: i32) -> i32; }\n#[inline(never)] fn late(x: u32) -> u32 { x + 1 }\nfn main() {\n    let mut fd = 3;\n    while fd < 256 {\n        unsafe { close(fd); }\n        fd += 1;\n    }\n    println!(\"{}\", late(41));\n}\n",
     );
     let out = Command::new(haste)
         .args(["run"])
@@ -623,23 +537,7 @@ fn compiler_test_filters_match_cli_behavior() {
         "api-filter",
         "test_filter",
         "api_test_filter",
-        r#"
-unsafe extern "C" {
-    fn haste_nonexistent_test_symbol_49123();
-}
-
-#[test]
-fn selected_passing_test() {
-    assert_eq!(2 + 2, 4);
-}
-
-#[test]
-fn unselected_broken_test() {
-    unsafe {
-        haste_nonexistent_test_symbol_49123();
-    }
-}
-"#,
+        "unsafe extern \"C\" { fn haste_nonexistent_test_symbol_49123(); }\n#[test]\nfn selected_passing_test() { assert_eq!(2 + 2, 4); }\n#[test]\nfn unselected_broken_test() { unsafe { haste_nonexistent_test_symbol_49123(); } }\n",
     );
     let haste = env!("CARGO_BIN_EXE_haste");
     let cli_out = Command::new(haste)
@@ -672,17 +570,8 @@ fn unselected_broken_test() {
 }
 
 fn write_worktree_test_fixture(name: &str) -> FixtureDir {
-    let dir = FixtureDir::new("tmpdir-wt", name);
-    std::fs::write(
-        dir.path().join("Cargo.toml"),
-        "[package]\nname = \"shared_wt_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .expect("write Cargo.toml");
-    std::fs::write(
-        dir.path().join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"shared_wt_pkg\"\nversion = \"0.1.0\"\n",
-    )
-    .expect("write Cargo.lock");
+    let dir = FixtureDir::write_crate("tmpdir-wt", name, "shared_wt_pkg", "");
+    drop(std::fs::remove_file(dir.path().join("src/main.rs")));
     std::fs::write(dir.path().join("src/lib.rs"), "").expect("write src/lib.rs");
     std::fs::create_dir_all(dir.path().join("tests")).expect("create tests dir");
     std::fs::write(
@@ -790,4 +679,117 @@ fn env_macro_change_invalidates_oneshot_and_daemon_executables() {
             .arg(dir.path())
             .output();
     }
+}
+
+#[test]
+fn session_checks_incrementally_across_edits_error_and_recovery() {
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("haste-session-missing-{}", std::process::id()));
+    let missing_err = Compiler::new()
+        .session(&missing)
+        .err()
+        .expect("missing workspace must fail session");
+    assert_eq!(missing_err.kind(), ErrorKind::Io);
+
+    let valid_src = "fn helper() -> i32 { 40 }\nfn main() { println!(\"session-ok:{}\", helper() + 2); }\n#[test]\nfn session_math() { assert_eq!(helper() + 2, 42); }\n";
+    let broken_src = "fn helper() -> i32 { \"bad\" }\nfn main() { println!(\"session-ok:{}\", helper() + 2); }\n#[test]\nfn session_math() { assert_eq!(helper() + 2, 42); }\n";
+    let dir = FixtureDir::write_crate("api-session", "incr", "api_session_incr", valid_src);
+    let main_rs = dir.path().join("src/main.rs");
+
+    let compiler = Compiler::builder().jobs(1).build().expect("valid compiler");
+    let mut session = compiler.session(dir.path()).expect("open session");
+    session.check().expect("initial session check succeeds");
+
+    std::fs::write(&main_rs, broken_src).expect("write type error edit");
+    let err = session
+        .check()
+        .expect_err("session check must catch newly introduced type error");
+    assert_eq!(err.kind(), ErrorKind::Compile);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("error[type]:") && msg.contains("src/main.rs:"),
+        "expected formatted diagnostic with source location, got:\n{msg}"
+    );
+
+    std::fs::write(&main_rs, valid_src).expect("write fixed source");
+    session.check().expect("recovered session check succeeds");
+    assert_eq!(session.run(&[]).expect("session run succeeds"), 0);
+    assert_eq!(session.test(&[]).expect("session test succeeds"), 0);
+
+    let bin = dir
+        .path()
+        .join(format!("api_session_out{}", std::env::consts::EXE_SUFFIX));
+    session.emit(&bin).expect("session emit succeeds");
+    let out = Command::new(&bin).output().expect("run emitted binary");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "session-ok:42");
+    session.check().expect("session check after emit succeeds");
+}
+
+#[test]
+fn session_rebuilds_when_build_script_watched_data_changes() {
+    let dir = FixtureDir::write_crate(
+        "api-session",
+        "watch-data",
+        "api_watch_data",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\nfn main() {\n    let expected: i32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);\n    assert_eq!(generated(), expected);\n}\n",
+    );
+    std::fs::write(dir.path().join("data.txt"), "10").expect("write initial data.txt");
+    std::fs::write(
+        dir.path().join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").expect(\"OUT_DIR\"));\n    let raw = std::fs::read_to_string(\"data.txt\").expect(\"read data.txt\");\n    let val = raw.trim();\n    std::fs::write(out.join(\"gen.rs\"), format!(\"pub fn generated() -> i32 {{ {val} }}\\n\")).expect(\"write gen.rs\");\n}\n",
+    )
+    .expect("write build.rs");
+
+    let compiler = Compiler::builder().jobs(1).build().expect("valid compiler");
+    let mut session = compiler.session(dir.path()).expect("open session");
+    session.check().expect("initial session check succeeds");
+    assert_eq!(session.run(&["10".to_owned()]).expect("initial run"), 0);
+
+    std::fs::write(dir.path().join("data.txt"), "\"bad\"").expect("write broken data.txt");
+    let err = session
+        .check()
+        .expect_err("type error in build.rs-generated file must fail check");
+    assert_eq!(err.kind(), ErrorKind::Compile);
+
+    std::fs::write(dir.path().join("data.txt"), "42").expect("write updated data.txt");
+    session.check().expect("updated data.txt check succeeds");
+    assert_eq!(session.run(&["42".to_owned()]).expect("updated run"), 0);
+}
+
+#[test]
+fn session_catches_same_size_and_same_mtime_edit() {
+    let dir = FixtureDir::write_crate(
+        "api-session",
+        "same-stamp",
+        "api_same_stamp",
+        "fn main() {\n    let _: u32 = 123;\n}\n",
+    );
+    let main_rs = dir.path().join("src/main.rs");
+    let mtime = std::fs::metadata(&main_rs)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let write_with_mtime = |src: &str| {
+        std::fs::write(&main_rs, src).expect("write main.rs");
+        std::fs::File::options()
+            .write(true)
+            .open(&main_rs)
+            .expect("open main.rs")
+            .set_modified(mtime)
+            .expect("restore mtime");
+    };
+
+    let compiler = Compiler::builder().jobs(1).build().expect("valid compiler");
+    let mut session = compiler.session(dir.path()).expect("open session");
+    session.check().expect("initial check passes");
+
+    write_with_mtime("fn main() {\n    let _: u32 = \"a\";\n}\n");
+    let err = session
+        .check()
+        .expect_err("same-size same-mtime type error must fail check");
+    assert_eq!(err.kind(), ErrorKind::Compile);
+
+    write_with_mtime("fn main() {\n    let _: u32 = 456;\n}\n");
+    session.check().expect("recovered check passes");
 }

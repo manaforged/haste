@@ -1,4 +1,5 @@
 mod args;
+mod clean;
 mod debug;
 mod help;
 
@@ -24,7 +25,11 @@ pub(crate) struct TestItem {
 }
 
 fn item_enabled(tree: &outline::tree::Crate, file_at: usize, at: usize) -> bool {
-    let items = &tree.files[file_at].items.items;
+    let file = &tree.files[file_at];
+    let items = &file.items.items;
+    if !tree.env.test && is_test_only_fn(tree, file, &items[at]) {
+        return false;
+    }
     let mut cur = Some(at);
     while let Some(idx) = cur {
         let item = &items[idx];
@@ -107,34 +112,115 @@ fn member_fns<'a>(
         .flat_map(move |krate| crate_fns(krate, &outline.crates[krate]))
 }
 
-fn test_target_selected(outline: &outline::Outline, krate: usize, sel: &crate::Selection) -> bool {
-    let test_name = sel.test.as_deref().map(|n| n.replace('-', "_"));
-    let bin_name = sel.bin.as_deref().map(|n| n.replace('-', "_"));
-    if !(sel.lib || sel.bins || test_name.is_some() || bin_name.is_some()) {
-        return true;
-    }
-    let root = &outline.roots[krate];
-    let is_lib_root = root.role == outline::Role::Lib
+pub(crate) fn target_name_matches(root_name: &str, selected: &str) -> bool {
+    root_name == selected || root_name.replace('-', "_") == selected.replace('-', "_")
+}
+
+pub(crate) fn is_lib_test_root(outline: &outline::Outline, root: &outline::Root) -> bool {
+    root.role == outline::Role::Lib
         || (root.role == outline::Role::Test
             && outline.roots.iter().any(|r| {
                 r.role == outline::Role::Lib && r.unit == root.unit && r.path == root.path
-            }));
-    (sel.lib && is_lib_root)
-        || (sel.bins && root.role == outline::Role::Bin)
-        || bin_name
-            .as_deref()
-            .is_some_and(|n| root.role == outline::Role::Bin && root.name == n)
-        || test_name
-            .as_deref()
-            .is_some_and(|n| root.role == outline::Role::Test && !is_lib_root && root.name == n)
+            }))
 }
 
-fn is_test_fn(
+pub(crate) fn validate_selected_targets(workspace: &graph::Workspace) -> Result<()> {
+    let sel = crate::selection();
+    if sel.test.is_empty() && sel.bin.is_empty() && sel.example.is_empty() {
+        return Ok(());
+    }
+    let member_units: Vec<_> = workspace
+        .graph
+        .units
+        .iter()
+        .filter(|u| {
+            workspace.graph.members.contains(&u.package)
+                && (sel.packages.is_empty()
+                    || sel
+                        .packages
+                        .contains(&workspace.packages[u.package].locked.name))
+        })
+        .collect();
+    let checks: [(
+        &str,
+        &[String],
+        fn(&graph::manifest::Manifest) -> &[graph::manifest::TargetSpec],
+    ); 3] = [
+        ("test", &sel.test, |m| &m.tests),
+        ("bin", &sel.bin, |m| &m.bins),
+        ("example", &sel.example, |m| &m.examples),
+    ];
+    for (kind, wanted, specs) in checks {
+        for name in wanted {
+            let found = member_units.iter().any(|unit| {
+                specs(&workspace.packages[unit.package].manifest)
+                    .iter()
+                    .any(|t| t.enabled(&unit.features) && target_name_matches(&t.name, name))
+            });
+            if !found {
+                anyhow::bail!("no {kind} target named '{name}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn test_target_selected(outline: &outline::Outline, krate: usize, sel: &crate::Selection) -> bool {
+    if !(sel.lib
+        || sel.bins
+        || !sel.test.is_empty()
+        || !sel.bin.is_empty()
+        || !sel.example.is_empty())
+    {
+        return true;
+    }
+    let root = &outline.roots[krate];
+    let is_lib_root = is_lib_test_root(outline, root);
+    (sel.lib && is_lib_root)
+        || (sel.bins && root.role == outline::Role::Bin)
+        || (root.role == outline::Role::Bin
+            && sel.bin.iter().any(|n| target_name_matches(&root.name, n)))
+        || (root.role == outline::Role::Example
+            && sel
+                .example
+                .iter()
+                .any(|n| target_name_matches(&root.name, n)))
+        || (root.role == outline::Role::Test
+            && !is_lib_root
+            && sel.test.iter().any(|n| target_name_matches(&root.name, n)))
+}
+
+fn item_coord(
+    tree: &outline::tree::Crate,
+    file: &outline::tree::File,
+    item: &outline::item::Item,
+) -> Option<(u32, u32)> {
+    let fidx = tree
+        .files
+        .iter()
+        .position(|f| std::ptr::eq(f.as_ref(), file))? as u32;
+    let idx = file
+        .items
+        .items
+        .iter()
+        .position(|it| std::ptr::eq(it, item))? as u32;
+    Some((fidx, idx))
+}
+
+fn is_test_fn(tree: &outline::tree::Crate, item_ref: ItemRef) -> bool {
+    tree.resolved_tests
+        .contains(&(item_ref.file, item_ref.item))
+}
+
+pub(crate) fn is_test_only_fn(
     tree: &outline::tree::Crate,
     file: &outline::tree::File,
     item: &outline::item::Item,
 ) -> bool {
-    outline::attr::has_attr(&file.source, &item.attrs, &tree.env, "test")
+    item.kind == outline::item::ItemKind::Fn
+        && item_coord(tree, file, item).is_some_and(|coord| {
+            tree.consumed.contains(&coord) || tree.resolved_tests.contains(&coord)
+        })
 }
 
 /// Counts enabled `#[test]` functions across loaded member test crates matching target selection.
@@ -145,7 +231,7 @@ pub(crate) fn outline_test_count(outline: &outline::Outline) -> usize {
             outline.crates[krate].env.test && test_target_selected(outline, krate, &sel)
         })
         .flat_map(|krate| crate_fns(krate, &outline.crates[krate]))
-        .filter(|(_, tree, file, item)| is_test_fn(tree, file, item))
+        .filter(|(item_ref, tree, _, _)| is_test_fn(tree, *item_ref))
         .count()
 }
 
@@ -155,10 +241,10 @@ pub(crate) fn test_items(
 ) -> Vec<TestItem> {
     let sel = crate::selection();
     member_fns(workspace, outline)
-        .filter(|(item_ref, tree, file, item)| {
+        .filter(|(item_ref, tree, _, _)| {
             tree.env.test
                 && test_target_selected(outline, item_ref.krate as usize, &sel)
-                && is_test_fn(tree, file, item)
+                && is_test_fn(tree, *item_ref)
         })
         .map(|(item_ref, tree, file, item)| {
             let should_panic =
@@ -344,17 +430,6 @@ pub(crate) fn print_test_report(
     if failed == 0 { 0 } else { 101 }
 }
 
-pub(crate) fn lib_fn_items(
-    workspace: &graph::Workspace,
-    outline: &outline::Outline,
-) -> Vec<ItemRef> {
-    outline
-        .members(workspace)
-        .flat_map(|krate| crate_items(krate, &outline.crates[krate], true))
-        .map(|(item_ref, _, _, _)| item_ref)
-        .collect()
-}
-
 pub(crate) fn case_items(workspace: &graph::Workspace, outline: &outline::Outline) -> Vec<ItemRef> {
     member_fns(workspace, outline)
         .filter(|(_, _, file, item)| {
@@ -416,9 +491,19 @@ fn report_cases(
         return crate::build::run(workspace, targets, args);
     }
     let started = Instant::now();
-    let mut build = crate::build::Build::load(workspace, targets)?;
+    let mut build = crate::build::Build::load_oneshot(workspace, targets)?;
     let result = match (request, out) {
-        (Request::Build, Some(path)) => build.emit_executable(workspace, path, stats.is_none()),
+        (Request::Build, Some(path)) => {
+            if let Some(bin) = default_run_bin(workspace) {
+                let mut cfg = crate::config::Config::current();
+                cfg.selection.bin = vec![bin];
+                crate::with_config(std::sync::Arc::new(cfg), || {
+                    build.emit_executable(workspace, path, stats.is_none())
+                })
+            } else {
+                build.emit_executable(workspace, path, stats.is_none())
+            }
+        }
         (Request::Build, None) if stats.is_none() => build
             .compile_binary_oneshot(workspace)
             .and_then(|()| build.check(started.elapsed())),
@@ -439,7 +524,7 @@ fn report_cases(
     if request == Request::Build && crate::substrate::noop::active(stats.map(|(p, _)| p)) {
         match &result {
             Ok(0) => {
-                let watch_paths = build.watch_paths();
+                let watch_paths = build.watch_paths(workspace);
                 let env_reads: Vec<String> = build
                     .env_reads()
                     .into_iter()
@@ -453,6 +538,7 @@ fn report_cases(
                     out,
                     build.reached_count(),
                 );
+                std::mem::forget((watch_paths, env_reads));
             }
             _ => crate::substrate::noop::invalidate(root, out),
         }
@@ -461,26 +547,31 @@ fn report_cases(
     result
 }
 
-fn clean_cache() -> Result<()> {
-    if crate::serve::stop(None)? != 0 {
-        anyhow::bail!("failed to stop active haste daemons");
+fn default_run_bin(workspace: &graph::Workspace) -> Option<String> {
+    let sel = crate::selection();
+    if !sel.bin.is_empty() || !sel.example.is_empty() {
+        return None;
     }
-    let home = crate::graph::store::home();
-    let quiet = crate::selection().quiet;
-    match std::fs::remove_dir_all(&home) {
-        Ok(()) => {
-            if !quiet {
-                eprintln!("removed {}", home.display());
-            }
+    let mut found = None;
+    for &pkg_idx in &workspace.graph.members {
+        let pkg = &workspace.packages[pkg_idx];
+        if !sel.packages.is_empty() && !sel.packages.contains(&pkg.locked.name) {
+            continue;
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if !quiet {
-                eprintln!("cache {} is already empty", home.display());
-            }
+        if pkg.manifest.bins.is_empty() {
+            continue;
         }
-        Err(err) => return Err(err).with_context(|| format!("removing {}", home.display())),
+        if found.is_some() {
+            return None;
+        }
+        found = Some(
+            pkg.manifest
+                .default_run
+                .clone()
+                .filter(|_| pkg.manifest.bins.len() > 1),
+        );
     }
-    Ok(())
+    found.flatten()
 }
 
 fn can_serve(command: Command, stats_json: Option<&std::path::Path>) -> bool {
@@ -541,7 +632,7 @@ fn run_parsed(
     out: Option<std::path::PathBuf>,
 ) -> Result<()> {
     match command {
-        Command::Clean => return clean_cache(),
+        Command::Clean { all } => return clean::run(all, &path),
         Command::Debug(Query::Items) => return print_items(&path),
         Command::Debug(Query::Expand) => return print_expanded(&path),
         Command::Serve(ServeAction::Status) => {
@@ -621,10 +712,7 @@ pub(crate) fn load_workspace(
     root: &std::path::Path,
     targets: &Targets,
 ) -> Result<graph::Workspace> {
-    let mut workspace = graph::load(root, targets, &crate::selection())?;
-    workspace.merge(graph::load_sysroot(&graph::library()?, targets)?);
-    crate::scripts::settle(&mut workspace, targets)?;
-    Ok(workspace)
+    graph::snapshot::load_or_build(root, targets)
 }
 
 fn report(
@@ -689,7 +777,7 @@ fn report(
         }
         Command::Serve(_) => 0,
         Command::Prep => report_prep(&workspace, &targets).map(|()| 0)?,
-        Command::Clean => 0,
+        Command::Clean { .. } => 0,
         Command::Debug(query) => report_query(query, (&workspace, &targets), argv).map(|()| 0)?,
     };
     if matches!(command, Command::Debug(Query::Graph)) {
@@ -700,5 +788,11 @@ fn report(
             loaded.as_secs_f64() * 1e3
         );
     }
+    if matches!(command, Command::Request(_)) {
+        std::mem::forget(workspace);
+    }
     Ok(status)
 }
+
+#[cfg(test)]
+mod tests;
