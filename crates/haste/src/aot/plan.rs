@@ -199,6 +199,7 @@ pub(crate) struct Plan<'a> {
     pub(crate) imports: Vec<PlanImport<'a>>,
     import_index: FxHashMap<&'a str, usize>,
     pub(crate) libs: BTreeSet<&'a str>,
+    panic_abort: bool,
 }
 
 fn collect_dynamic_chunk<'a>(syms: impl Iterator<Item = &'a Symbol>) -> Result<Vec<Binding<'a>>> {
@@ -223,6 +224,7 @@ impl<'a> Plan<'a> {
             imports: Vec::new(),
             import_index: FxHashMap::default(),
             libs: BTreeSet::new(),
+            panic_abort: exe.panic_abort,
         };
         extra_imports
             .iter()
@@ -284,6 +286,56 @@ impl<'a> Plan<'a> {
         Ok(plan)
     }
 
+    pub(crate) fn macho_framework_path(raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        let fw = raw
+            .strip_prefix("framework:")
+            .or_else(|| raw.strip_prefix("framework="))
+            .or_else(|| raw.strip_suffix(".framework"))?
+            .trim()
+            .trim_end_matches(".framework");
+        (!fw.is_empty()).then(|| format!("/System/Library/Frameworks/{fw}.framework/{fw}"))
+    }
+
+    pub(super) fn macho_libs(
+        &self,
+        extra_libs: &[String],
+    ) -> (Vec<String>, Vec<Option<usize>>, bool) {
+        let mut libs = vec!["/usr/lib/libSystem.B.dylib".to_owned()];
+        let mut has_untyped_bundle = false;
+        for extra in extra_libs {
+            if !extra.contains(".framework/") {
+                has_untyped_bundle = true;
+            }
+            push_macho_lib(&mut libs, extra.clone());
+        }
+        for &l in self.libs.iter().filter(|&&l| !l.contains(".so")) {
+            push_macho_lib(&mut libs, format!("@rpath/lib{l}.dylib"));
+        }
+        let mut ordinals = Vec::with_capacity(self.imports.len());
+        let mut has_flat = false;
+        for imp in &self.imports {
+            let ord = match imp
+                .link_lib
+                .and_then(|raw| normalize_macho_lib(raw, extra_libs))
+            {
+                Some(path) => Some(push_macho_lib(&mut libs, path)),
+                None if !has_untyped_bundle
+                    && libs.iter().skip(1).all(|l| l.contains(".framework/")) =>
+                {
+                    Some(1)
+                }
+                None if libs.len() == 1 => Some(1),
+                None => {
+                    has_flat = true;
+                    None
+                }
+            };
+            ordinals.push(ord);
+        }
+        (libs, ordinals, !has_flat)
+    }
+
     fn add_unwind_walk(&mut self) {
         if self.has_shim(Shim::StartPanic) {
             self.visit(Binding::Shim(Shim::UnwindWalk));
@@ -306,14 +358,25 @@ impl<'a> Plan<'a> {
         (table, walk)
     }
 
+    fn resolve_shim(&self, shim: Shim) -> Shim {
+        if shim == Shim::StartPanic && self.panic_abort {
+            Shim::StartPanicAbort
+        } else {
+            shim
+        }
+    }
+
     fn visit(&mut self, binding: Binding<'a>) {
         match binding {
-            Binding::Shim(shim) if !self.shim_index.contains_key(&shim) => {
-                self.shim_index.insert(shim, self.shims.len());
-                self.shims.push(shim);
-                shims::deps(shim)
-                    .iter()
-                    .for_each(|&dep| self.add_import(dep, None, None));
+            Binding::Shim(shim) => {
+                let shim = self.resolve_shim(shim);
+                if !self.shim_index.contains_key(&shim) {
+                    self.shim_index.insert(shim, self.shims.len());
+                    self.shims.push(shim);
+                    shims::deps(shim)
+                        .iter()
+                        .for_each(|&dep| self.add_import(dep, None, None));
+                }
             }
             Binding::Import {
                 name,
@@ -351,6 +414,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(in crate::aot) fn shim_idx(&self, shim: Shim) -> Result<usize> {
+        let shim = self.resolve_shim(shim);
         self.shim_index
             .get(&shim)
             .copied()
@@ -406,4 +470,132 @@ pub(crate) fn resolve_sym(
 ) -> Result<u64> {
     plan.resolve_with(sym, addrs, (base_va, shim_offs), stub_va)
         .map(|(_, va)| va)
+}
+
+fn push_macho_lib(libs: &mut Vec<String>, path: String) -> usize {
+    if let Some(idx) = libs.iter().position(|existing| *existing == path) {
+        idx + 1
+    } else {
+        libs.push(path);
+        libs.len()
+    }
+}
+
+const MACOS_FRAMEWORKS: &[&str] = &[
+    "Accelerate",
+    "AppKit",
+    "AudioToolbox",
+    "AVFoundation",
+    "Carbon",
+    "CFNetwork",
+    "Cocoa",
+    "CoreAudio",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreMedia",
+    "CoreServices",
+    "CoreText",
+    "CoreVideo",
+    "CryptoTokenKit",
+    "DiskArbitration",
+    "Foundation",
+    "IOKit",
+    "LocalAuthentication",
+    "Metal",
+    "Network",
+    "OpenGL",
+    "QuartzCore",
+    "Security",
+    "ServiceManagement",
+    "SystemConfiguration",
+    "UniformTypeIdentifiers",
+    "UserNotifications",
+];
+
+fn normalize_macho_lib(raw: &str, extra_libs: &[String]) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('/') || raw.starts_with('@') {
+        return Some(raw.to_owned());
+    }
+    if let Some(fw_path) = Plan::macho_framework_path(raw) {
+        return Some(fw_path);
+    }
+    let fw_suffix = format!("/{raw}.framework/{raw}");
+    if let Some(found) = extra_libs.iter().find(|p| p.ends_with(&fw_suffix)) {
+        return Some(found.clone());
+    }
+    if matches!(raw, "c" | "System" | "m" | "pthread" | "dl" | "util") {
+        return Some("/usr/lib/libSystem.B.dylib".to_owned());
+    }
+    let sys_fw = format!("/System/Library/Frameworks/{raw}.framework/{raw}");
+    if MACOS_FRAMEWORKS.contains(&raw)
+        || (cfg!(target_os = "macos") && std::path::Path::new(&sys_fw).exists())
+    {
+        return Some(sys_fw);
+    }
+    Some(if raw.ends_with(".dylib") {
+        if raw.starts_with("lib") {
+            format!("@rpath/{raw}")
+        } else {
+            format!("@rpath/lib{raw}")
+        }
+    } else if matches!(
+        raw,
+        "z" | "bz2" | "lzma" | "sqlite3" | "iconv" | "c++" | "objc" | "xml2"
+    ) {
+        format!("/usr/lib/lib{raw}.dylib")
+    } else {
+        format!("@rpath/lib{raw}.dylib")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macho_framework_path_and_extra_libs_dedup_keep_ordinal() {
+        let cf = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+        assert_eq!(
+            Plan::macho_framework_path("framework=CoreFoundation").as_deref(),
+            Some(cf)
+        );
+        assert_eq!(
+            Plan::macho_framework_path("framework:Security").as_deref(),
+            Some("/System/Library/Frameworks/Security.framework/Security")
+        );
+        assert_eq!(Plan::macho_framework_path("framework="), None);
+
+        let darwin = haste_codegen::Target::find("aarch64-apple-darwin").expect("darwin target");
+        let mut exe = Executable::new(darwin);
+        exe.extra_libs.push(cf.to_owned());
+        exe.relocs.push(crate::aot::CodeReloc {
+            offset: 0,
+            kind: haste_codegen::RelocKind::Arm64Call26,
+            symbol: Symbol::Host(HostSymbol::Dynamic {
+                name: "puts".into(),
+                lib: None,
+            }),
+        });
+        exe.relocs.push(crate::aot::CodeReloc {
+            offset: 4,
+            kind: haste_codegen::RelocKind::Arm64Call26,
+            symbol: Symbol::Host(HostSymbol::Dynamic {
+                name: "CFTimeZoneCopySystem".into(),
+                lib: Some("framework=CoreFoundation".into()),
+            }),
+        });
+        let plan = Plan::collect(&exe, &[]).expect("collect plan");
+        let (libs, ordinals, two_level) = plan.macho_libs(&exe.extra_libs);
+        assert_eq!(libs, vec!["/usr/lib/libSystem.B.dylib", cf]);
+        assert!(two_level);
+        assert_eq!(ordinals[plan.import_idx("puts").expect("puts")], Some(1));
+        assert_eq!(
+            ordinals[plan.import_idx("CFTimeZoneCopySystem").expect("cf")],
+            Some(2)
+        );
+    }
 }
