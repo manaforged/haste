@@ -184,6 +184,7 @@ pub struct Infer<'c, 'a> {
     auto_dep: usize,
     matches: Vec<(ExprId, Ty, crate::body::List)>,
     let_pats: Vec<(PatId, Ty)>,
+    named_param_pats: Vec<(u32, Res, Ty)>,
     uninhabited: HashMap<Ty, bool>,
     active_discr: Option<(ItemRef, Vec<Option<i128>>, Vec<bool>)>,
 }
@@ -425,6 +426,7 @@ impl<'c, 'a> Infer<'c, 'a> {
             auto_dep: usize::MAX,
             matches: Vec::new(),
             let_pats: Vec::new(),
+            named_param_pats: Vec::new(),
             uninhabited: HashMap::default(),
             active_discr: None,
         }
@@ -618,10 +620,32 @@ impl Infer<'_, '_> {
         match *arena.pat(pat) {
             crate::body::Pat::Bind {
                 name,
+                mutable,
                 sub: None,
                 by_ref: false,
-                ..
             } => {
+                if !mutable {
+                    if let Some((found, res)) = self.named_pat(name)? {
+                        let local = self.new_local(ty);
+                        if let Some(own) = own {
+                            self.bind_pat(own, ty)?;
+                            self.let_pats.push((own, ty));
+                            self.out.unpacks.insert(local, own);
+                        } else {
+                            self.named_param_pats.push((name, res, ty));
+                            let mut target = ty;
+                            if !self.is_const(&res) {
+                                while let Kind::Ref(_, inner) =
+                                    *self.cx.types.kind(self.resolve(target))
+                                {
+                                    target = inner;
+                                }
+                            }
+                            self.unify(target, found)?;
+                        }
+                        return Ok(local);
+                    }
+                }
                 let local = self.new_local(ty);
                 self.scope_name(name, local);
                 Ok(local)
@@ -633,6 +657,7 @@ impl Infer<'_, '_> {
                 };
                 let local = self.new_local(ty);
                 self.bind_pat(own, ty)?;
+                self.let_pats.push((own, ty));
                 self.out.unpacks.insert(local, own);
                 Ok(local)
             }
@@ -656,7 +681,7 @@ pub fn discriminants(
 
 #[cfg(feature = "diff-harness")]
 pub use zonk::is_case_sig;
-pub use zonk::{is_concrete_fn, is_copy, test_sig};
+pub use zonk::{is_concrete_fn, is_copy, poly_field_types, test_sig};
 
 /// The return type of the non-generic function `item`.
 pub fn return_type(cx: &mut Context<'_>, item: ItemRef) -> Result<Ty> {

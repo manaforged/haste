@@ -10,16 +10,13 @@ use rustc_lexer::TokenKind;
 use super::super::super::Context;
 use super::super::super::impls::ImplRef;
 use super::super::super::substs::Substs;
-use super::super::super::ty::{Kind, Ty};
+use super::super::super::ty::{Kind, Ty, try_map_children};
 use super::super::scope::type_params;
 use super::super::{Infer, detached};
+use super::coherence::{check_inherent_impl_coherence, check_trait_impl_rules};
 
 fn block_is_user(cx: &Context<'_>, block: ImplRef) -> bool {
-    let krate = match block {
-        ImplRef::Module { krate, .. } => krate,
-        ImplRef::Body(item) => item.krate,
-    };
-    !cx.outline.is_fixed(krate)
+    !cx.outline.is_fixed(block.krate())
 }
 
 fn trait_has_methods(cx: &Context<'_>, of: ItemRef) -> bool {
@@ -80,12 +77,32 @@ pub(in super::super) fn check_trait_impl_block(cx: &mut Context<'_>, block: Impl
     if !block_is_user(cx, block) {
         return Ok(());
     }
-    let Some(of) = cx.impl_trait(block) else {
-        return Ok(());
-    };
+    let flight = cx.store.lookups.checked_impls.clone();
+    flight
+        .run_cached(
+            cx,
+            block,
+            |cx| {
+                let before = cx.quiet_mark();
+                check_trait_impl_block_uncached(cx, block)?;
+                Ok(cx.quiet_mark() == before)
+            },
+            |_| Ok(false),
+        )
+        .map(|_| ())
+}
+
+fn check_trait_impl_block_uncached(cx: &mut Context<'_>, block: ImplRef) -> Result<()> {
     let Ok(header) = cx.impl_header(block) else {
         return Ok(());
     };
+    if header.trait_ref.is_none() {
+        return check_inherent_impl_coherence(cx, block);
+    }
+    let Some(of) = cx.impl_trait(block) else {
+        return Ok(());
+    };
+    check_trait_impl_rules(cx, block, of, &header, header.negative)?;
     if header.negative {
         return Ok(());
     }
@@ -123,7 +140,7 @@ fn impl_item_ref(cx: &Context<'_>, block: ImplRef) -> ItemRef {
     }
 }
 
-fn impl_block_span(cx: &Context<'_>, block: ImplRef) -> Option<Span> {
+pub(super) fn impl_block_span(cx: &Context<'_>, block: ImplRef) -> Option<Span> {
     let (src, entry) = cx.item(impl_item_ref(cx, block));
     Span::from_token(src, entry.start)
 }
@@ -158,12 +175,13 @@ fn check_impl_unsafe(cx: &Context<'_>, block: ImplRef, of: ItemRef) -> Result<()
         return Ok(());
     }
     let name = cx.name(of);
-    Err(Diagnostic::new(
+    Err(impl_diag(
         DiagnosticKind::Type,
         format!("the trait `{name}` requires an `unsafe impl` declaration"),
+        impl_block_span(cx, block),
+        format!("implementing the trait `{name}` requires `unsafe`"),
+        None,
     )
-    .with_span(impl_block_span(cx, block))
-    .with_primary_label(format!("implementing the trait `{name}` requires `unsafe`"))
     .into())
 }
 
@@ -213,12 +231,13 @@ fn check_missing_trait_items(cx: &Context<'_>, block: ImplRef, of: ItemRef) -> R
         }
         let name = cx.plain_name(member);
         if cx.member(block, name).is_none() {
-            return Err(Diagnostic::new(
+            return Err(impl_diag(
                 DiagnosticKind::Type,
                 format!("not all trait items implemented, missing: `{name}`"),
+                impl_block_span(cx, block),
+                format!("missing `{name}` in implementation"),
+                None,
             )
-            .with_span(impl_block_span(cx, block))
-            .with_primary_label(format!("missing `{name}` in implementation"))
             .into());
         }
     }
@@ -293,27 +312,20 @@ fn check_impl_supertraits(
                     infer.select(super_trait, target, args)?.is_some()
                 };
                 if !held && infer.cx.quiet_mark() == before {
-                    let ty_name = infer.show(target);
-                    let trait_name = infer.cx.name(super_trait);
-                    return Ok(Some(
-                        Diagnostic::new(
-                            DiagnosticKind::Trait,
-                            format!("the trait bound `{ty_name}: {trait_name}` is not satisfied"),
-                        )
-                        .with_span(impl_block_span(infer.cx, block))
-                        .with_primary_label(format!(
-                            "the trait `{trait_name}` is not implemented for `{ty_name}`"
-                        )),
-                    ));
+                    let (ty_name, trait_name) = (infer.show(target), infer.cx.name(super_trait));
+                    return Ok(Some(impl_diag(
+                        DiagnosticKind::Trait,
+                        format!("the trait bound `{ty_name}: {trait_name}` is not satisfied"),
+                        impl_block_span(infer.cx, block),
+                        format!("the trait `{trait_name}` is not implemented for `{ty_name}`"),
+                        None,
+                    )));
                 }
             }
             Ok(None)
         })
     });
-    match diag {
-        Ok(Some(err)) => Err(err.into()),
-        _ => Ok(()),
-    }
+    unwrap_diag(diag)
 }
 
 fn check_impl_method_compat(
@@ -334,7 +346,7 @@ fn check_impl_method_compat(
             "expected safe fn, found unsafe fn"
         };
         return Err(compat_diag(
-            format!("method `{name}` has an incompatible type for trait"),
+            name,
             item_name_span(cx, impl_item),
             label,
             item_name_span(cx, trait_item),
@@ -398,22 +410,22 @@ fn check_impl_method_compat(
             (trait_item, &trait_sig, &trait_params, trait_ret, trait_own),
         ))
     });
-    match diag {
-        Ok(Some(err)) => Err(err.into()),
-        _ => Ok(()),
-    }
+    unwrap_diag(diag)
 }
 
 fn compat_diag(
-    msg: String,
+    name: &str,
     primary_span: Option<Span>,
     primary_label: impl Into<String>,
     trait_span: Option<Span>,
 ) -> Diagnostic {
-    Diagnostic::new(DiagnosticKind::Type, msg)
-        .with_span(primary_span)
-        .with_primary_label(primary_label)
-        .with_label(trait_span, "type in trait")
+    impl_diag(
+        DiagnosticKind::Type,
+        format!("method `{name}` has an incompatible type for trait"),
+        primary_span,
+        primary_label,
+        Some((trait_span, "type in trait")),
+    )
 }
 
 fn compare_method_sigs(
@@ -428,25 +440,22 @@ fn compare_method_sigs(
         usize,
     ),
 ) -> Option<Diagnostic> {
-    let msg = format!("method `{name}` has an incompatible type for trait");
-    let trait_head_span = item_name_span(infer.cx, trait_item);
-    let impl_head_span = item_name_span(infer.cx, impl_item);
     if impl_params.len() != trait_params.len() || impl_sig.variadic != trait_sig.variadic {
         return Some(compat_diag(
-            msg,
-            impl_head_span,
+            name,
+            item_name_span(infer.cx, impl_item),
             format!(
                 "expected {} parameter(s), found {}",
                 trait_params.len(),
                 impl_params.len()
             ),
-            trait_head_span,
+            item_name_span(infer.cx, trait_item),
         ));
     }
     for (idx, (&trait_p, &impl_p)) in trait_params.iter().zip(impl_params).enumerate() {
         if !types_compatible(infer, trait_p, impl_p) {
             return Some(compat_diag(
-                msg,
+                name,
                 method_param_span(infer.cx, impl_item, impl_sig, idx),
                 format!(
                     "expected `{}`, found `{}`",
@@ -461,22 +470,22 @@ fn compare_method_sigs(
         trait_sig.is_async || trait_sig.opaque || impl_sig.is_async || impl_sig.opaque;
     if !opaque_or_async && !types_compatible(infer, trait_ret, impl_ret) {
         return Some(compat_diag(
-            msg,
-            impl_head_span,
+            name,
+            item_name_span(infer.cx, impl_item),
             format!(
                 "expected `{}`, found `{}`",
                 infer.show(trait_ret),
                 infer.show(impl_ret)
             ),
-            trait_head_span,
+            item_name_span(infer.cx, trait_item),
         ));
     }
     if trait_own != impl_own || impl_sig.receiver.is_some() != trait_sig.receiver.is_some() {
         return Some(compat_diag(
-            msg,
-            impl_head_span,
+            name,
+            item_name_span(infer.cx, impl_item),
             "method signature does not match trait",
-            trait_head_span,
+            item_name_span(infer.cx, trait_item),
         ));
     }
     None
@@ -511,6 +520,9 @@ fn normalize_block_proj(
         return ty;
     }
     let ty = infer.resolve(ty);
+    if !infer.cx.types.has_projs(ty) {
+        return ty;
+    }
     match *infer.cx.types.kind(ty) {
         Kind::Proj(proj_id) => {
             let proj = infer.cx.types.proj(proj_id);
@@ -532,87 +544,17 @@ fn normalize_block_proj(
             }
             ty
         }
-        Kind::Ref(m, inner) => {
-            let next = normalize_block_proj(infer, block, of, self_ty, inner, depth - 1);
-            if next == inner {
-                ty
-            } else {
-                infer.cx.types.intern(Kind::Ref(m, next))
-            }
-        }
-        Kind::Ptr(m, inner) => {
-            let next = normalize_block_proj(infer, block, of, self_ty, inner, depth - 1);
-            if next == inner {
-                ty
-            } else {
-                infer.cx.types.intern(Kind::Ptr(m, next))
-            }
-        }
-        Kind::Slice(inner) => {
-            let next = normalize_block_proj(infer, block, of, self_ty, inner, depth - 1);
-            if next == inner {
-                ty
-            } else {
-                infer.cx.types.intern(Kind::Slice(next))
-            }
-        }
-        Kind::Array(elem, len) => {
-            let next = normalize_block_proj(infer, block, of, self_ty, elem, depth - 1);
-            if next == elem {
-                ty
-            } else {
-                infer.cx.types.intern(Kind::Array(next, len))
-            }
-        }
-        Kind::Tuple(substs) => {
-            let orig = infer.cx.types.substs(substs).to_vec();
-            let next: Vec<Ty> = orig
-                .iter()
-                .map(|&t| normalize_block_proj(infer, block, of, self_ty, t, depth - 1))
-                .collect();
-            if next == orig {
-                ty
-            } else {
-                let s = infer.cx.types.intern_substs(&next);
-                infer.cx.types.intern(Kind::Tuple(s))
-            }
-        }
-        Kind::Adt(item, substs) => {
-            let orig = infer.cx.types.substs(substs).to_vec();
-            let next: Vec<Ty> = orig
-                .iter()
-                .map(|&t| normalize_block_proj(infer, block, of, self_ty, t, depth - 1))
-                .collect();
-            if next == orig {
-                ty
-            } else {
-                let s = infer.cx.types.intern_substs(&next);
-                infer.cx.types.intern(Kind::Adt(item, s))
-            }
-        }
-        Kind::FnPtr(params, ret) => {
-            let orig = infer.cx.types.substs(params).to_vec();
-            let next_p: Vec<Ty> = orig
-                .iter()
-                .map(|&t| normalize_block_proj(infer, block, of, self_ty, t, depth - 1))
-                .collect();
-            let next_r = normalize_block_proj(infer, block, of, self_ty, ret, depth - 1);
-            if next_p == orig && next_r == ret {
-                ty
-            } else {
-                let s = infer.cx.types.intern_substs(&next_p);
-                infer.cx.types.intern(Kind::FnPtr(s, next_r))
-            }
-        }
-        Kind::Pat(inner, range) => {
-            let next = normalize_block_proj(infer, block, of, self_ty, inner, depth - 1);
-            if next == inner {
-                ty
-            } else {
-                infer.cx.types.intern(Kind::Pat(next, range))
-            }
-        }
-        _ => ty,
+        _ => try_map_children(infer, ty, |i| &i.cx.types, &mut |i, child| {
+            Ok::<_, std::convert::Infallible>(normalize_block_proj(
+                i,
+                block,
+                of,
+                self_ty,
+                child,
+                depth - 1,
+            ))
+        })
+        .unwrap_or(ty),
     }
 }
 
@@ -670,4 +612,69 @@ fn substs_compatible(infer: &Infer<'_, '_>, a: Substs, b: Substs) -> bool {
             .iter()
             .zip(sb)
             .all(|(&xa, &xb)| types_compatible(infer, xa, xb))
+}
+
+pub(super) fn fresh_impl_header(
+    infer: &mut Infer<'_, '_>,
+    block: ImplRef,
+    is_trait: bool,
+) -> Result<(Vec<Ty>, Ty, Vec<Ty>)> {
+    let args: Vec<Ty> = (0..infer.impl_params(block)?)
+        .map(|_| infer.fresh(Kind::Var))
+        .collect();
+    let (_, self_ty) = infer.impl_frame(block, &args)?;
+    let trait_args = if is_trait {
+        infer.impl_trait_args(block, &args, self_ty)?
+    } else {
+        Vec::new()
+    };
+    Ok((args, self_ty, trait_args))
+}
+
+pub(super) fn unify_headers(
+    infer: &mut Infer<'_, '_>,
+    a: ImplRef,
+    b: ImplRef,
+    is_trait: bool,
+) -> Option<(Vec<Ty>, Ty, Vec<Ty>, Ty)> {
+    let ((pa, sa, aa), (pb, sb, ab)) = (
+        fresh_impl_header(infer, a, is_trait).ok()?,
+        fresh_impl_header(infer, b, is_trait).ok()?,
+    );
+    (aa.len() == ab.len()
+        && infer.unifies(sa, sb)
+        && aa.iter().zip(&ab).all(|(&x, &y)| infer.unifies(x, y)))
+    .then_some((pa, sa, pb, sb))
+}
+
+fn unwrap_diag(diag: Result<Option<Diagnostic>>) -> Result<()> {
+    match diag {
+        Ok(Some(err)) => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn run_impl_diag(
+    cx: &mut Context<'_>,
+    block: ImplRef,
+    f: impl FnOnce(&mut Infer<'_, '_>) -> Result<Option<Diagnostic>>,
+) -> Result<()> {
+    unwrap_diag(detached(cx, impl_item_ref(cx, block), f))
+}
+
+pub(super) fn impl_diag(
+    kind: DiagnosticKind,
+    msg: impl Into<String>,
+    span: Option<Span>,
+    label: impl Into<String>,
+    other: Option<(Option<Span>, &str)>,
+) -> Diagnostic {
+    let diag = Diagnostic::new(kind, msg)
+        .with_span(span)
+        .with_primary_label(label);
+    if let Some((s, l)) = other {
+        diag.with_label(s, l)
+    } else {
+        diag
+    }
 }

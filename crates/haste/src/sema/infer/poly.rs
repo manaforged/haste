@@ -1,3 +1,4 @@
+mod coherence;
 mod compat;
 mod env;
 mod solve;
