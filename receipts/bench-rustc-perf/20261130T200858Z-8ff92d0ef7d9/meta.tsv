@@ -1,0 +1,15 @@
+haste_commit	8ff92d0ef7d998b6b25e25988fd2b406a5f06715
+haste_dirty	0
+haste_version	haste 0.0.0 (8ff92d0e)
+os	Darwin
+arch	arm64
+cpu	Apple M4
+cpus	10
+rustc	rustc 1.100.1 (20ddd0171 2026-11-25)
+date_utc	2026-11-30T20:08:58Z
+suite	rustc-perf
+rounds	5
+cold	1
+long	0
+compute_target_cpu	native
+workspace	

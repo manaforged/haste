@@ -1,0 +1,526 @@
+borrowck	borrowck/accidentally-cloning-ref-borrow-error.rs	other-err: error[type]: mismatched types: `&mut &X<Y>` and `&mut X<Var(4)>`
+borrowck	borrowck/alias-liveness/escaping-bounds-2.rs	accepted
+borrowck	borrowck/alias-liveness/name-region.rs	accepted
+borrowck	borrowck/already-borrowed-as-mutable-if-let-133941.rs	borrow diagnostic on other lines than //~ ERROR 24,29,33,37,40,43
+borrowck	borrowck/argument_number_mismatch_ice.rs	other-err: error[type]: method `example` has an incompatible type for trait
+borrowck	borrowck/array-slice-coercion-mismatch-15783.rs	other-err: error[type]: mismatched types: `Option<&[&str; 1]>` and `Option<&[&str]>`
+borrowck	borrowck/assign-op-invariance-lifetime.rs	borrow diagnostic on other lines than //~ ERROR 35
+borrowck	borrowck/assignment-to-immutable-ref.rs	borrow diagnostic on other lines than //~ ERROR 8,12
+borrowck	borrowck/augmented-assignments.rs	borrow diagnostic on other lines than //~ ERROR 20,27
+borrowck	borrowck/bad-drop-side-effects.rs	other-err: error: $TMP/borrowck/work/13/crate/src/main.rs:16 h: 
+borrowck	borrowck/borrow-of-local-returned-from-closure-body-kinds.rs	accepted
+borrowck	borrowck/borrow-raw-address-of-borrowed.rs	borrow diagnostic on other lines than //~ ERROR 5,14,15
+borrowck	borrowck/borrow-raw-address-of-mutability.rs	borrow diagnostic on other lines than //~ ERROR 3,9,19,27,35
+borrowck	borrowck/borrow-tuple-fields.rs	borrow diagnostic on other lines than //~ ERROR 12,18,23,28,33,38
+borrowck	borrowck/borrowck-access-permissions.rs	borrow diagnostic on other lines than //~ ERROR 10,16,27,36,46,59
+borrowck	borrowck/borrowck-anon-fields-struct.rs	borrow diagnostic on other lines than //~ ERROR 29
+borrowck	borrowck/borrowck-anon-fields-tuple.rs	borrow diagnostic on other lines than //~ ERROR 27
+borrowck	borrowck/borrowck-anon-fields-variant.rs	borrow diagnostic on other lines than //~ ERROR 16,34,36
+borrowck	borrowck/borrowck-borrow-from-owned-ptr.rs	borrow diagnostic on other lines than //~ ERROR 18,25,32,64,73,74,81,88,95,102,122
+borrowck	borrowck/borrowck-borrow-from-stack-variable.rs	borrow diagnostic on other lines than //~ ERROR 18,25,32,61,70,71,78,85,92,99,120
+borrowck	borrowck/borrowck-borrow-from-temporary.rs	accepted
+borrowck	borrowck/borrowck-borrow-overloaded-auto-deref.rs	other-err: error: $TMP/borrowck/work/45/crate/src/main.rs:35 der
+borrowck	borrowck/borrowck-borrow-overloaded-deref.rs	other-err: error: $TMP/borrowck/work/46/crate/src/main.rs:11 der
+borrowck	borrowck/borrowck-closures-mut-of-imm.rs	borrow diagnostic on other lines than //~ ERROR 10,12
+borrowck	borrowck/borrowck-closures-unique.rs	borrow diagnostic on other lines than //~ ERROR 27,33,39,44
+borrowck	borrowck/borrowck-describe-lvalue.rs	borrow diagnostic on other lines than //~ ERROR 37,44,51,59,67,74,81,88,96,105,113,118,123,128,139,144,149,154,166,168,171,184,190,206,221,232,242,253,261,263,273
+borrowck	borrowck/borrowck-drop-from-guard.rs	borrow diagnostic on other lines than //~ ERROR 9,16
+borrowck	borrowck/borrowck-for-loop-correct-cmt-for-pattern.rs	borrow diagnostic on other lines than //~ ERROR 12,18,22
+borrowck	borrowck/borrowck-for-loop-head-linkage.rs	borrow diagnostic on other lines than //~ ERROR 7,8
+borrowck	borrowck/borrowck-insert-during-each.rs	borrow diagnostic on other lines than //~ ERROR 17,19
+borrowck	borrowck/borrowck-lend-flow-loop.rs	borrow diagnostic on other lines than //~ ERROR 29,92
+borrowck	borrowck/borrowck-loan-rcvr-overloaded-op.rs	borrow diagnostic on other lines than //~ ERROR 38,39
+borrowck	borrowck/borrowck-loan-rcvr.rs	borrow diagnostic on other lines than //~ ERROR 24,35
+borrowck	borrowck/borrowck-match-already-borrowed.rs	borrow diagnostic on other lines than //~ ERROR 9,12,22,23
+borrowck	borrowck/borrowck-match-binding-is-assignment.rs	borrow diagnostic on other lines than //~ ERROR 14,20,26,32,38
+borrowck	borrowck/borrowck-move-error-many-places.rs	borrow diagnostic on other lines than //~ ERROR 15
+borrowck	borrowck/borrowck-move-error-with-note.rs	borrow diagnostic on other lines than //~ ERROR 13,30,48
+borrowck	borrowck/borrowck-move-out-from-array-match.rs	borrow diagnostic on other lines than //~ ERROR 13,23,33,45,56,67,78,89,99,111
+borrowck	borrowck/borrowck-move-out-from-array-use-match.rs	borrow diagnostic on other lines than //~ ERROR 13,23,33,45,56,67,78,89,99,111,123,131,139,147
+borrowck	borrowck/borrowck-move-out-from-array-use.rs	borrow diagnostic on other lines than //~ ERROR 10,16,22,30,36,42,48,54,60,68,76,82,88,94
+borrowck	borrowck/borrowck-move-out-of-struct-with-dtor.rs	borrow diagnostic on other lines than //~ ERROR 9,16,20
+borrowck	borrowck/borrowck-move-out-of-tuple-struct-with-dtor.rs	borrow diagnostic on other lines than //~ ERROR 9,16,20
+borrowck	borrowck/borrowck-move-out-of-vec-tail.rs	borrow diagnostic on other lines than //~ ERROR 17
+borrowck	borrowck/borrowck-multiple-captures.rs	borrow diagnostic on other lines than //~ ERROR 12,27,38,41,51
+borrowck	borrowck/borrowck-mut-borrow-linear-errors.rs	borrow diagnostic on other lines than //~ ERROR 10,11,12
+borrowck	borrowck/borrowck-mutate-in-guard.rs	borrow diagnostic on other lines than //~ ERROR 10,12,23,25
+borrowck	borrowck/borrowck-overloaded-index-move-index.rs	borrow diagnostic on other lines than //~ ERROR 50,53
+borrowck	borrowck/borrowck-overloaded-index-ref-index.rs	borrow diagnostic on other lines than //~ ERROR 49,51,56
+borrowck	borrowck/borrowck-partial-reinit-1.rs	borrow diagnostic on other lines than //~ ERROR 27,33
+borrowck	borrowck/borrowck-reborrow-from-mut.rs	borrow diagnostic on other lines than //~ ERROR 13,18,23,45,52,53,58,63,68,73,88
+borrowck	borrowck/borrowck-reborrow-from-shorter-lived-andmut.rs	borrow diagnostic on other lines than //~ ERROR 9
+borrowck	borrowck/borrowck-return-variable-on-stack-via-clone.rs	accepted
+borrowck	borrowck/borrowck-slice-pattern-element-loan-array.rs	borrow diagnostic on other lines than //~ ERROR 6,12,19,21,26,32,39,46
+borrowck	borrowck/borrowck-slice-pattern-element-loan-slice.rs	borrow diagnostic on other lines than //~ ERROR 6,14,22,25,28,33,36,39,47,56,65
+borrowck	borrowck/borrowck-unboxed-closures.rs	borrow diagnostic on other lines than //~ ERROR 3,7,12
+borrowck	borrowck/borrowck-uninit-field-access.rs	borrow diagnostic on other lines than //~ ERROR 21,25,29
+borrowck	borrowck/borrowck-uninit-in-assignop.rs	borrow diagnostic on other lines than //~ ERROR 6,9,12,15,18,21,24,27,30,33
+borrowck	borrowck/borrowck-uninit-ref-chain.rs	borrow diagnostic on other lines than //~ ERROR 8,11,14,18,22,27,31
+borrowck	borrowck/borrowck-uninit.rs	other-err: error[type]: slice pattern on Var(2)
+borrowck	borrowck/borrowck-union-borrow-nested.rs	borrow diagnostic on other lines than //~ ERROR 24
+borrowck	borrowck/borrowck-union-borrow.rs	borrow diagnostic on other lines than //~ ERROR 23,28,44,49,55,60,65,70,76,81,87,92
+borrowck	borrowck/borrowck-union-move.rs	borrow diagnostic on other lines than //~ ERROR 26,31,36,63,68,83
+borrowck	borrowck/borrowck-union-uninitialized.rs	borrow diagnostic on other lines than //~ ERROR 13,14
+borrowck	borrowck/borrowck-use-in-index-lvalue.rs	borrow diagnostic on other lines than //~ ERROR 5,8
+borrowck	borrowck/cannot-borrow-index-output-mutably.rs	other-err: error[type]: cannot index Container by &mut bool
+borrowck	borrowck/cannot-return-ref-to-fn-param-in-filter-map.rs	accepted
+borrowck	borrowck/closure-call-static-obligation-ice.rs	accepted
+borrowck	borrowck/closure-upvar-named-lifetime.rs	borrow diagnostic on other lines than //~ ERROR 17,19,32,34
+borrowck	borrowck/deref-field-pattern-ref-suggestion-issue-146995.rs	borrow diagnostic on other lines than //~ ERROR 7,14
+borrowck	borrowck/deref-index-pattern-ref-suggestion.rs	borrow diagnostic on other lines than //~ ERROR 7,14
+borrowck	borrowck/disallow-possibly-uninitialized.rs	borrow diagnostic on other lines than //~ ERROR 6,11,16,20
+borrowck	borrowck/drop-in-loop.rs	accepted
+borrowck	borrowck/fn-item-check-trait-ref.rs	accepted
+borrowck	borrowck/fn-item-check-type-params.rs	borrow diagnostic on other lines than //~ ERROR 31,39,48,54
+borrowck	borrowck/fn-ptr-lifetime-mismatch-with-impl-trait-arg.rs	accepted
+borrowck	borrowck/fnmut-borrow-error-in-closure-match.rs	other-err: error[type]: pattern path is not a tuple constructor
+borrowck	borrowck/ice-mutability-error-slicing-121807.rs	other-err: error[type]: not all trait items implemented, missing: `read_word`
+borrowck	borrowck/implementation-not-general-enough-ice-133252.rs	accepted
+borrowck	borrowck/index-mut-help.rs	accepted
+borrowck	borrowck/index-mut-help2.rs	borrow diagnostic on other lines than //~ ERROR 30,31,40,53,62,71,95,98,113,131,134,158,159,160
+borrowck	borrowck/issue-101119.rs	accepted
+borrowck	borrowck/issue-102209.rs	accepted
+borrowck	borrowck/issue-103624.rs	borrow diagnostic on other lines than //~ ERROR 14,16
+borrowck	borrowck/issue-111554.rs	borrow diagnostic on other lines than //~ ERROR 5,10,21
+borrowck	borrowck/issue-20801.rs	borrow diagnostic on other lines than //~ ERROR 26,29,32,35
+borrowck	borrowck/issue-31287-drop-in-guard.rs	borrow diagnostic on other lines than //~ ERROR 5,11
+borrowck	borrowck/issue-36082.rs	exit 134 (crash)
+borrowck	borrowck/issue-54499-field-mutation-marks-mut-as-used.rs	borrow diagnostic on other lines than //~ ERROR 12,20,28
+borrowck	borrowck/issue-54499-field-mutation-of-moved-out-with-mut.rs	borrow diagnostic on other lines than //~ ERROR 13,22,31
+borrowck	borrowck/issue-54499-field-mutation-of-moved-out.rs	borrow diagnostic on other lines than //~ ERROR 13,16,24,27,35,38
+borrowck	borrowck/issue-54499-field-mutation-of-never-init.rs	borrow diagnostic on other lines than //~ ERROR 12,20,28
+borrowck	borrowck/issue-55492-borrowck-migrate-scans-parents.rs	borrow diagnostic on other lines than //~ ERROR 10,22,36,42,48,54
+borrowck	borrowck/issue-62107-match-arm-scopes.rs	borrow diagnostic on other lines than //~ ERROR 4
+borrowck	borrowck/issue-64453.rs	borrow diagnostic on other lines than //~ ERROR 4,13
+borrowck	borrowck/issue-7573.rs	borrow diagnostic on other lines than //~ ERROR 17
+borrowck	borrowck/issue-81899.rs	exit 1 (crash)
+borrowck	borrowck/issue-82126-mismatched-subst-and-hir.rs	other-err: error: $TMP/borrowck/work/271/crate/src/main.rs:16 bu
+borrowck	borrowck/issue-82462.rs	accepted
+borrowck	borrowck/issue-85765-closure.rs	borrow diagnostic on other lines than //~ ERROR 6,13,20,27
+borrowck	borrowck/issue-85765.rs	borrow diagnostic on other lines than //~ ERROR 5,12,19,26
+borrowck	borrowck/issue-87456-point-to-closure.rs	borrow diagnostic on other lines than //~ ERROR 10
+borrowck	borrowck/issue-88434-minimal-example.rs	exit 1 (crash)
+borrowck	borrowck/issue-88434-removal-index-should-be-less.rs	exit 1 (crash)
+borrowck	borrowck/issue-93078.rs	accepted
+borrowck	borrowck/issue-95079-missing-move-in-nested-closure.rs	accepted
+borrowck	borrowck/let_underscore_temporary.rs	borrow diagnostic on other lines than //~ ERROR 11,26,39,54,71,92
+borrowck	borrowck/liberated-region-from-outer-closure.rs	accepted
+borrowck	borrowck/many-mutable-borrows.rs	borrow diagnostic on other lines than //~ ERROR 2
+borrowck	borrowck/mismatched-pointer-type-in-self-7061.rs	other-err: error[type]: mismatched types: `&mut BarStruct` and `Box<BarStruct, Global>`
+borrowck	borrowck/move-in-pattern-mut.rs	borrow diagnostic on other lines than //~ ERROR 18,22
+borrowck	borrowck/move-in-pattern.rs	borrow diagnostic on other lines than //~ ERROR 19,23
+borrowck	borrowck/move-in-static-initializer-issue-38520.rs	borrow diagnostic on other lines than //~ ERROR 12,13
+borrowck	borrowck/mut-borrow-in-loop.rs	accepted
+borrowck	borrowck/mut-borrow-of-mut-ref.rs	borrow diagnostic on other lines than //~ ERROR 5,19,35
+borrowck	borrowck/mut-borrow-outside-loop.rs	borrow diagnostic on other lines than //~ ERROR 7,15
+borrowck	borrowck/mutability-errors.rs	borrow diagnostic on other lines than //~ ERROR 9,10,11,12,16,17,18,19,23,24,25,26,30,31,32,33,40,41,42,43,46,47,48,49,53,60,61,62,63,66,67,68,69,76,77,78,79
+borrowck	borrowck/non-ADT-struct-pattern-box-pattern-ice-121463.rs	other-err: error: $TMP/borrowck/work/313/crate/src/main.rs:4 mai
+borrowck	borrowck/option-inspect-mutation.rs	borrow diagnostic on other lines than //~ ERROR 10,16
+borrowck	borrowck/or-patterns.rs	borrow diagnostic on other lines than //~ ERROR 8,10,18,20,29,31,38,40,46,48,55,57
+borrowck	borrowck/reassignment_immutable_fields_overlapping.rs	borrow diagnostic on other lines than //~ ERROR 12,13
+borrowck	borrowck/regions-bound-missing-bound-in-impl.rs	accepted
+borrowck	borrowck/return-local-binding-from-desugaring.rs	accepted
+borrowck	borrowck/rvalue-borrow-scope-error.rs	borrow diagnostic on other lines than //~ ERROR 30,31,32,33,34,35,36
+borrowck	borrowck/slice-index-bounds-check-invalidation.rs	accepted
+borrowck	borrowck/span-semicolon-issue-139049.rs	accepted
+borrowck	borrowck/suggest-as-ref-on-mut-closure.rs	borrow diagnostic on other lines than //~ ERROR 7,12
+borrowck	borrowck/suggest-assign-rvalue.rs	borrow diagnostic on other lines than //~ ERROR 13,22,25,29,33,36,40,44,48,52
+borrowck	borrowck/suggest-lt-on-ty-alias-w-generics.rs	accepted
+borrowck	borrowck/suggest-ref-mut-issue-118596.rs	borrow diagnostic on other lines than //~ ERROR 4,9
+borrowck	borrowck/suggestions/overloaded-index-not-mut-but-should-be-mut.rs	borrow diagnostic on other lines than //~ ERROR 7,14,19
+borrowck	borrowck/tainted-promoteds.rs	other-err: error[type]: f: mismatched types: `i32` and `u32`
+borrowck	borrowck/trait-impl-argument-difference-ice.rs	other-err: error[type]: not all trait items implemented, missing: `read_word`
+borrowck	borrowck/two-phase-surprise-no-conflict.rs	borrow diagnostic on other lines than //~ ERROR 21,57,119,122,125,128,138,141,144,154,158,162
+borrowck	borrowck/unboxed-closures-move-upvar-from-non-once-ref-closure.rs	borrow diagnostic on other lines than //~ ERROR 12
+borrowck	borrowck/unconstrained-closure-lifetime-generic.rs	accepted
+borrowck	borrowck/unconstrained-closure-lifetime-trait-object.rs	accepted
+borrowck	borrowck/unmatched-arg-and-hir-arg-issue-126385.rs	accepted
+borrowck	borrowck/use-moved-value-in-match-guard-drop.rs	borrow diagnostic on other lines than //~ ERROR 10,18
+borrowck	borrowck/var-matching-lifetime-but-unused-not-mentioned.rs	accepted
+borrowck	borrowck/wrong-loop-explain-borrow-error-issue-164169.rs	other-err: error: $TMP/borrowck/work/358/crate/src/main.rs:7 tes
+run-pass	abi/numbers-arithmetic/float-struct.rs	check failed (exit 1)
+run-pass	alloc-error/default-alloc-error-hook.rs	jit crash (exit 101) (crash)
+check-pass	array-slice-vec/infer_array_len.rs	check failed (exit 1)
+run-pass	array-slice-vec/issue-18425.rs	check failed (exit 1)
+run-pass	array-slice-vec/subslice-patterns-const-eval.rs	jit crash (exit 101) (crash)
+run-pass	array-slice-vec/variance-vec-covariant.rs	check failed (exit 1)
+build-pass	asm/generic-const.rs	build failed (exit 1)
+check-pass	asm/issue-89305.rs	check failed (exit 1)
+check-pass	associated-consts/assoc-const-and-type-same-name.rs	check failed (exit 1)
+check-pass	associated-type-bounds/assoc-type-bound-through-where-clause.rs	check failed (exit 1)
+check-pass	associated-type-bounds/entails-sized-dyn-compatibility.rs	check failed (exit 1)
+check-pass	associated-type-bounds/nested-gat-projection.rs	check failed (exit 1)
+run-pass	associated-types/assoc-type-add-output-via-operator-syntax.rs	check failed (exit 1)
+run-pass	associated-types/assoc-type-in-extern-fn-signature.rs	jit exit 101 vs rustc 0
+run-pass	associated-types/associated-types-conditional-dispatch.rs	check failed (exit 1)
+run-pass	associated-types/associated-types-eq-obj.rs	check failed (exit 1)
+check-pass	associated-types/issue-65934.rs	check failed (exit 1)
+check-pass	associated-types/issue-69398.rs	check failed (exit 1)
+check-pass	associated-types/issue-71113.rs	check failed (exit 1)
+check-pass	associated-types/issue-91069.rs	check failed (exit 1)
+check-pass	associated-types/issue-91234.rs	check failed (exit 1)
+run-pass	associated-types/same-name-assoc-type-and-method.rs	check failed (exit 1)
+run-pass	async-await/async-closures/type-name.rs	jit crash (exit 101) (crash)
+run-pass	async-await/async-fn-size-moved-locals.rs	jit crash (exit 101) (crash)
+run-pass	async-await/future-sizes/future-as-arg.rs	jit crash (exit 101) (crash)
+check-pass	attributes/dont-dup-expr-attrs.rs	check failed (exit 1)
+check-pass	attributes/path-inline-module.rs	check failed (exit 1)
+run-pass	auto-traits/auto-is-contextual.rs	check failed (exit 1)
+check-pass	binding/issue-53114-borrow-checks.rs	check failed (exit 1)
+run-pass	binding/match-bot-2.rs	check failed (exit 1)
+run-pass	binop/binary-op-on-fn-ptr-eq.rs	check failed (exit 1)
+run-pass	binop/compound-assign-by-ref.rs	jit crash (exit 101) (crash)
+check-pass	borrowck/array-disjoint-borrows-issue-135671.rs	check failed (exit 1)
+check-pass	borrowck/borrowck-move-out-from-array-no-overlap-match.rs	check failed (exit 1)
+check-pass	borrowck/borrowck-move-out-from-array-no-overlap.rs	check failed (exit 1)
+check-pass	borrowck/borrowck-move-out-from-array-use-no-overlap-match.rs	check failed (exit 1)
+check-pass	borrowck/borrowck-move-out-from-array-use-no-overlap.rs	check failed (exit 1)
+run-pass	borrowck/issue-62007-assign-box.rs	check failed (exit 1)
+run-pass	borrowck/issue-62007-assign-field.rs	check failed (exit 1)
+run-pass	borrowck/pointer-reassignment-after-deref-78192.rs	check failed (exit 1)
+run-pass	borrowck/reborrow-in-match-ref-mut-option.rs	check failed (exit 1)
+run-pass	cast/cast-enum-const.rs	check failed (exit 1)
+run-pass	cast/cast-rfc0401.rs	jit exit 101 vs rustc 0
+check-pass	cast/ptr-ptr-to-ptr-ptr-different-regions.rs	check failed (exit 1)
+check-pass	cast/ptr-to-trait-obj-ok.rs	check failed (exit 1)
+run-pass	cfg/cfg_stmt_expr.rs	check failed (exit 1)
+run-pass	closures/2229_closure_analysis/optimization/edge_case_run_pass.rs	check failed (exit 1)
+run-pass	closures/2229_closure_analysis/preserve_field_drop_order2.rs	jit stdout mismatch (revision twenty_eighteen)
+check-pass	closures/closure_requires_expectation.rs	check failed (exit 1)
+check-pass	closures/issue-72408-nested-closures-exponential.rs	check crash (exit 134) (crash)
+run-pass	codegen/issue-55976.rs	check failed (exit 1)
+check-pass	coercion/coerce-mut-ref-to-raw-ptr-borrow-expires.rs	check failed (exit 1)
+run-pass	coercion/coerce-unify.rs	check failed (exit 1)
+check-pass	coercion/fudge-inference/fudge-eager-resolve-breakage-3.rs	check failed (exit 1)
+check-pass	coercion/index-coercion-over-indexmut-72002.rs	check failed (exit 1)
+check-pass	coercion/leak_check_fndef_lub.rs	check failed (exit 1)
+run-pass	coercion/trait-object-arrays-11205.rs	check failed (exit 1)
+run-pass	coercion/trait-object-coercion-distribution-9951.rs	check failed (exit 1)
+check-pass	coherence/clone-impl-unsized-slice.rs	check failed (exit 1)
+check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs	check failed (exit 1)
+check-pass	coherence/coherence-fn-inputs.rs	check failed (exit 1)
+check-pass	coherence/coherence-projection-ok.rs	check failed (exit 1)
+check-pass	coherence/coherence-subtyping.rs	check failed (exit 1)
+check-pass	coherence/coherent-due-to-fulfill.rs	check failed (exit 1)
+check-pass	coherence/trait-implementation-coherence-check-57162.rs	check failed (exit 1)
+run-pass	command/issue-10626.rs	jit crash (exit 101) (crash)
+check-pass	conditional-compilation/cfg_attr_path.rs	check failed (exit 1)
+check-pass	conditional-compilation/inner-cfg-non-inline-mod.rs	check failed (exit 1)
+check-pass	const-generics/arg-in-pat-2.rs	check failed (exit 1)
+check-pass	const-generics/arg-in-pat-3.rs	check failed (exit 1)
+run-pass	const-generics/const-generic-type_name.rs	jit crash (exit 101) (crash)
+run-pass	const-generics/defaults/trait_objects.rs	check failed (exit 1)
+check-pass	const-generics/defaults/type-default-const-param-name.rs	check failed (exit 1)
+check-pass	const-generics/early/const_arg_trivial_macro_expansion-3-pass.rs	check failed (exit 1)
+run-pass	const-generics/generic_arg_infer/array-repeat-expr.rs	check failed (exit 1)
+check-pass	const-generics/generic_arg_infer/paren_infer.rs	check failed (exit 1)
+run-pass	const-generics/min_const_generics/macro.rs	check failed (exit 1)
+run-pass	const-generics/promotion.rs	jit crash (exit 101) (crash)
+check-pass	consts/const_in_pattern/issue-53708.rs	check failed (exit 1)
+run-pass	consts/const_refs_to_static.rs	check failed (exit 1)
+run-pass	consts/const-block-non-item-statement-rpass.rs	check failed (exit 1)
+check-pass	consts/const-block-non-item-statement.rs	check failed (exit 1)
+check-pass	consts/const-blocks/nll-pass.rs	check failed (exit 1)
+check-pass	consts/const-eval/ice-packed.rs	check failed (exit 1)
+check-pass	consts/const-eval/issue-70804-fn-subtyping.rs	check failed (exit 1)
+build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs	build failed (exit 1)
+run-pass	consts/const-fn.rs	check failed (exit 1)
+run-pass	consts/const-labeled-break.rs	check failed (exit 1)
+run-pass	consts/const-repeated-values.rs	check failed (exit 1)
+run-pass	consts/consts-in-patterns.rs	check failed (exit 1)
+check-pass	consts/control-flow/feature-gate-const-if-match.rs	check crash (exit 101) (crash)
+check-pass	consts/issue-65348.rs	check failed (exit 1)
+run-pass	consts/packed_pattern.rs	check failed (exit 1)
+run-pass	consts/packed_pattern2.rs	check failed (exit 1)
+check-pass	consts/raw-ptr-const.rs	check failed (exit 1)
+run-pass	consts/static-ref-to-const-array-element.rs	check failed (exit 1)
+run-pass	consts/zst_no_llvm_alloc.rs	jit crash (exit 101) (crash)
+check-pass	derives/debug/derive-debug-newtype-unsized-slice.rs	check failed (exit 1)
+run-pass	derives/debug/derive-Debug-use-ufcs-struct.rs	jit crash (exit 101) (crash)
+run-pass	derives/debug/derive-Debug-use-ufcs-tuple.rs	jit crash (exit 101) (crash)
+run-pass	derives/default/deriving-default-enum.rs	check failed (exit 1)
+check-pass	derives/derive-multiple-with-packed.rs	check failed (exit 1)
+check-pass	derives/derive-renamed.rs	check failed (exit 1)
+run-pass	derives/deriving-associated-types.rs	check failed (exit 1)
+run-pass	derives/deriving-hash.rs	check failed (exit 1)
+run-pass	derives/deriving-with-repr-packed-3.rs	check failed (exit 1)
+run-pass	derives/eq-ord/derive-partial-ord-discriminant-64bit.rs	check failed (exit 1)
+run-pass	derives/eq-ord/derive-partial-ord-discriminant.rs	check failed (exit 1)
+run-pass	destructuring-assignment/drop-order.rs	jit crash (exit 101) (crash)
+run-pass	destructuring-assignment/nested_destructure.rs	check failed (exit 1)
+run-pass	destructuring-assignment/slice_destructure.rs	check failed (exit 1)
+run-pass	destructuring-assignment/struct_destructure.rs	jit exit 101 vs rustc 0
+run-pass	destructuring-assignment/tuple_destructure.rs	check failed (exit 1)
+run-pass	destructuring-assignment/tuple_struct_destructure.rs	check failed (exit 1)
+run-pass	drop/drop-order-comparisons-let-chains.rs	jit crash (exit 101) (crash)
+run-pass	drop/dynamic-drop-async.rs	jit crash (exit 134) (crash)
+run-pass	drop/issue-23338-ensure-param-drop-order.rs	jit crash (exit 101) (crash)
+run-pass	drop/issue-48962.rs	jit crash (exit 101) (crash)
+run-pass	drop/issue-90752-raw-ptr-shenanigans.rs	jit crash (exit 101) (crash)
+run-pass	drop/repeat-drop.rs	check failed (exit 1)
+run-pass	dst/dst-struct.rs	check failed (exit 1)
+run-pass	dst/dst-trait.rs	check failed (exit 1)
+check-pass	dyn-keyword/dyn-2015-no-warnings-without-lints.rs	check failed (exit 1)
+run-pass	entry-point/imported_main_from_inner_mod.rs	jit exit 1 vs rustc 0
+run-pass	enum-discriminant/const-implicit-enum-discriminant.rs	check failed (exit 1)
+run-pass	enum-discriminant/discriminant_value-wrapper.rs	check failed (exit 1)
+run-pass	enum-discriminant/issue-61696.rs	jit crash (exit 101) (crash)
+run-pass	enum-discriminant/niche.rs	check crash (exit 1) (crash)
+check-pass	enum-discriminant/size-of-discriminant-no-cycle.rs	check failed (exit 1)
+check-pass	enum/enum-inside-enum-issue-40350.rs	check failed (exit 1)
+run-pass	expr/compound-assignment/eval-order.rs	jit crash (exit 101) (crash)
+build-pass	extern/extern-no-mangle.rs	build failed (exit 1)
+check-pass	fn/implied-bounds-impl-header-projections.rs	check failed (exit 1)
+run-pass	for-loop-while/for-loop-lifetime-of-unbound-values.rs	jit crash (exit 101) (crash)
+check-pass	frontmatter/location-include-in-expr-ctxt.rs	check failed (exit 1)
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-1.rs	check failed (exit 1)
+run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs	check failed (exit 1)
+run-pass	generic-associated-types/generic-associated-type-bounds.rs	check failed (exit 1)
+check-pass	generic-associated-types/issue-102333.rs	check failed (exit 1)
+check-pass	generic-associated-types/issue-70303.rs	check failed (exit 1)
+run-pass	generic-associated-types/issue-76826.rs	check failed (exit 1)
+check-pass	generic-associated-types/issue-87748.rs	check failed (exit 1)
+run-pass	generic-associated-types/iterable.rs	check failed (exit 1)
+run-pass	generic-associated-types/streaming_iterator.rs	check failed (exit 1)
+check-pass	half-open-range-patterns/half-open-range-pats-exhaustive-pass.rs	check failed (exit 1)
+check-pass	higher-ranked/leak-check/leak-check-in-selection-7-coherence.rs	check failed (exit 1)
+run-pass	hygiene/hygiene.rs	jit crash (exit 101) (crash)
+run-pass	hygiene/hygienic-labels-in-let.rs	jit crash (exit 142) (crash)
+run-pass	hygiene/hygienic-labels.rs	jit crash (exit 101) (crash)
+run-pass	impl-trait/closure-in-impl-trait-arg.rs	check failed (exit 1)
+check-pass	impl-trait/defining-use-uncaptured-non-universal-region.rs	check failed (exit 1)
+check-pass	impl-trait/dyn-trait-elided-two-inputs-ref-param.rs	check failed (exit 1)
+check-pass	impl-trait/fresh-lifetime-from-bare-trait-obj-114664.rs	check failed (exit 1)
+check-pass	impl-trait/in-ctfe/array-len.rs	check failed (exit 1)
+check-pass	impl-trait/in-ctfe/enum-discr.rs	check failed (exit 1)
+check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs	check failed (exit 1)
+check-pass	impl-trait/in-ctfe/match-arm-exhaustive.rs	check failed (exit 1)
+run-pass	impl-trait/issues/issue-51185.rs	check failed (exit 1)
+check-pass	impl-trait/lifetime-ambiguity-regression.rs	check failed (exit 1)
+check-pass	impl-trait/multiple-lifetimes/inverse-bounds.rs	check failed (exit 1)
+run-pass	impl-trait/nesting.rs	check failed (exit 1)
+check-pass	impl-trait/recursive-parent-trait-method-call.rs	check failed (exit 1)
+check-pass	impl-trait/trait_upcasting.rs	check failed (exit 1)
+check-pass	impl-trait/unsize_adt.rs	check failed (exit 1)
+check-pass	impl-trait/unsize_slice.rs	check failed (exit 1)
+check-pass	implied-bounds/dyn-erasure-no-tait.rs	check failed (exit 1)
+check-pass	implied-bounds/hrlt-implied-trait-bounds-roundtrip.rs	check failed (exit 1)
+check-pass	implied-bounds/implied-bounds-on-nested-references-plus-variance-2.rs	check failed (exit 1)
+run-pass	imports/import-glob-crate.rs	check failed (exit 1)
+check-pass	imports/overwrite-different-vis-2.rs	check failed (exit 1)
+run-pass	include-macros/normalization.rs	check failed (exit 1)
+check-pass	inference/infer-binary-operand-behind-reference.rs	check failed (exit 1)
+check-pass	inference/inference-variable-behind-raw-pointer.rs	check failed (exit 1)
+check-pass	inference/untyped-primitives.rs	check failed (exit 1)
+run-pass	io-checks/io-stdout-blocking-writes.rs	jit crash (exit 101) (crash)
+run-pass	io-checks/stdout-stderr-separation.rs	jit crash (exit 101) (crash)
+check-pass	iterators/into-iter-on-boxed-slices-2021.rs	check failed (exit 1)
+run-pass	iterators/into-iter-on-boxed-slices-lint.rs	check failed (exit 1)
+check-pass	keyword/soup.rs	check failed (exit 1)
+run-pass	let-else/let-else-drop-order.rs	jit crash (exit 101) (crash)
+check-pass	lexer/ident_normalization.rs	check failed (exit 1)
+run-pass	lexer/lexer-crlf-line-endings-string-literal-doc-comment.rs	check failed (exit 1)
+run-pass	lifetimes/any-lifetime-escape-higher-rank.rs	check failed (exit 1)
+check-pass	lifetimes/bare-trait-object-borrowck.rs	check failed (exit 1)
+check-pass	lifetimes/bare-trait-object.rs	check failed (exit 1)
+check-pass	lifetimes/raw/macro-lt.rs	check failed (exit 1)
+check-pass	lifetimes/raw/simple.rs	check failed (exit 1)
+check-pass	lifetimes/raw/three-tokens.rs	check failed (exit 1)
+check-pass	lifetimes/static-bound-fulfillment-with-pointer-7268.rs	check failed (exit 1)
+run-pass	lifetimes/tail-expr-lock-poisoning.rs	jit crash (exit 101) (revision edition2021) (crash)
+check-pass	lint/dangling-pointers-from-locals.rs	check failed (exit 1)
+check-pass	lint/expansion-time.rs	check failed (exit 1)
+check-pass	lint/fn-ptr-comparisons-134345.rs	check failed (exit 1)
+check-pass	lint/fn-ptr-comparisons.rs	check failed (exit 1)
+check-pass	lint/keyword-idents/multi-file.rs	check failed (exit 1)
+check-pass	lint/non-local-defs/weird-exprs.rs	check failed (exit 1)
+check-pass	lint/ptr_null_checks.rs	check failed (exit 1)
+check-pass	lint/unknown-lints/allow-in-other-module.rs	check failed (exit 1)
+run-pass	lint/unused/for-loop-no-spurious-unused-variable-lint.rs	check failed (exit 1)
+check-pass	lint/use-redundant/use-redundant-issue-78894.rs	check failed (exit 1)
+check-pass	liveness/liveness-consts.rs	check failed (exit 1)
+run-pass	macros/cfg_select-expr.rs	check failed (exit 1)
+run-pass	macros/cfg-expr.rs	check failed (exit 1)
+check-pass	macros/expand-full-in-format-str.rs	check failed (exit 1)
+run-pass	macros/issue-37175.rs	jit stdout mismatch
+check-pass	macros/issue-40469.rs	check failed (exit 1)
+check-pass	macros/issue-69838-mods-relative-to-included-path.rs	check failed (exit 1)
+run-pass	macros/issue-8709.rs	jit crash (exit 101) (crash)
+check-pass	macros/issue-95267.rs	check failed (exit 1)
+check-pass	macros/issue-98466-allow.rs	check failed (exit 1)
+check-pass	macros/issue-98466.rs	check failed (exit 1)
+check-pass	macros/issue-99265.rs	check failed (exit 1)
+check-pass	macros/issue-99907.rs	check failed (exit 1)
+run-pass	macros/macro-doc-raw-str-hashes.rs	jit crash (exit 101) (crash)
+build-pass	macros/macro-expanded-include/test.rs	build failed (exit 1)
+run-pass	macros/macro-first-set.rs	jit crash (exit 101) (crash)
+run-pass	macros/macro-include-items.rs	check failed (exit 1)
+run-pass	macros/macro-lifetime-used-with-labels.rs	jit crash (exit 101) (crash)
+check-pass	macros/macro-pat-follow-2018.rs	check failed (exit 1)
+run-pass	macros/macro-pat-pattern-followed-by-or.rs	check failed (exit 1)
+run-pass	macros/module-path-in-nested-modules.rs	jit crash (exit 101) (crash)
+check-pass	macros/out-of-scope-calls-false-positives.rs	check failed (exit 1)
+run-pass	macros/syntax-extension-source-utils.rs	check failed (exit 1)
+check-pass	macros/type-macros-simple.rs	check failed (exit 1)
+check-pass	macros/user-defined-macro-rules.rs	check failed (exit 1)
+check-pass	match/const_non_normal_zst_ref_pattern.rs	check failed (exit 1)
+check-pass	match/divergent-guard-only-fails.rs	check failed (exit 1)
+check-pass	match/divergent-guard-unconditional.rs	check failed (exit 1)
+run-pass	match/match-string-slice.rs	jit stdout mismatch
+run-pass	methods/method-probe-no-guessing-dyn-trait.rs	check failed (exit 1)
+check-pass	mir/issue-91745.rs	check failed (exit 1)
+check-pass	mir/issue-99866.rs	check failed (exit 1)
+run-pass	mir/mir_autoderef.rs	check failed (exit 1)
+run-pass	mir/mir_drop_order.rs	jit crash (exit 101) (crash)
+run-pass	mir/mir_let_chains_drop_order.rs	jit crash (exit 101) (crash)
+run-pass	mir/mir_match_guard_let_chains_drop_order.rs	jit crash (exit 101) (revision edition2021) (crash)
+run-pass	modules/mod_dir_implicit.rs	check failed (exit 1)
+run-pass	modules/mod_dir_path_multi.rs	check failed (exit 1)
+run-pass	modules/mod_dir_path.rs	check failed (exit 1)
+run-pass	modules/mod_dir_path2.rs	check failed (exit 1)
+run-pass	modules/mod_dir_path3.rs	check failed (exit 1)
+run-pass	modules/mod_dir_recursive.rs	check failed (exit 1)
+run-pass	modules/mod_dir_simple.rs	check failed (exit 1)
+run-pass	modules/mod_file_with_path_attr.rs	check failed (exit 1)
+run-pass	modules/mod_file.rs	check failed (exit 1)
+run-pass	modules/special_module_name_ignore.rs	check failed (exit 1)
+check-pass	never_type/regress/address-of-never.rs	check failed (exit 1)
+check-pass	nll/assign-while-to-immutable.rs	check failed (exit 1)
+check-pass	nll/issue-27583.rs	check failed (exit 1)
+run-pass	nll/issue-45696-long-live-borrows-in-boxes.rs	check failed (exit 1)
+run-pass	nll/issue-57960.rs	check failed (exit 1)
+check-pass	nll/issue-63154-normalize.rs	check failed (exit 1)
+check-pass	nll/ty-outlives/issue-53789-2.rs	check failed (exit 1)
+build-pass	non_modrs_mods_and_inline_mods/non_modrs_mods_and_inline_mods.rs	build failed (exit 1)
+run-pass	non_modrs_mods/non_modrs_mods.rs	check failed (exit 1)
+check-pass	object-lifetime/object-lifetime-default-assoc-ty-binding-item-bounds-static.rs	check failed (exit 1)
+check-pass	object-lifetime/object-lifetime-default-trait-ref-lifetime-bound-on-assoc-ty.rs	check failed (exit 1)
+run-pass	offset-of/offset-of-tuple-nested.rs	check failed (exit 1)
+run-pass	or-patterns/issue-70413-no-unreachable-pat-and-guard.rs	jit crash (exit 101) (crash)
+run-pass	or-patterns/search-via-bindings.rs	jit crash (exit 101) (crash)
+run-pass	overloaded/overloaded_deref_with_ref_pattern.rs	jit crash (exit 101) (crash)
+run-pass	packed/dyn-trait.rs	jit crash (exit 101) (crash)
+run-pass	packed/misaligned-reference-drop-field-99838.rs	jit crash (exit 101) (crash)
+check-pass	parser/forced-keywords/pre-2021-edition-pass.rs	check failed (exit 1)
+check-pass	parser/issues/issue-105634.rs	check failed (exit 1)
+check-pass	parser/macro/macro-dotdotdot-may-not-begin-a-type.rs	check failed (exit 1)
+run-pass	parser/macro/statement-boundaries.rs	check failed (exit 1)
+run-pass	parser/ranges-precedence.rs	check failed (exit 1)
+check-pass	parser/struct-literal-in-match-guard.rs	check failed (exit 1)
+check-pass	pattern/move-ref-patterns/borrowck-move-ref-pattern-pass.rs	check failed (exit 1)
+check-pass	pattern/move-ref-patterns/move-ref-patterns-closure-captures-pass.rs	check failed (exit 1)
+check-pass	pattern/slice-array-infer.rs	check failed (exit 1)
+check-pass	pattern/slice-patterns-nested.rs	check failed (exit 1)
+check-pass	pattern/usefulness/const-pat-ice.rs	check failed (exit 1)
+check-pass	pattern/usefulness/issue-65413-constants-and-slices-exhaustiveness.rs	check failed (exit 1)
+check-pass	pattern/usefulness/issue-71930-type-of-match-scrutinee.rs	check failed (exit 1)
+check-pass	pattern/usefulness/issue-88747.rs	check failed (exit 1)
+build-pass	privacy/restricted/lookup-ignores-private.rs	build failed (exit 1)
+check-pass	proc-macro/derive-multiple-with-packed.rs	check failed (exit 1)
+run-pass	process/env-args-reverse-iterator.rs	jit crash (exit 101) (crash)
+run-pass	process/inherit-env.rs	jit crash (exit 101) (crash)
+run-pass	process/issue-13304.rs	jit crash (exit 101) (crash)
+run-pass	process/issue-14456.rs	jit crash (exit 101) (crash)
+run-pass	process/issue-14940.rs	jit crash (exit 101) (crash)
+run-pass	process/issue-16272.rs	jit crash (exit 101) (crash)
+run-pass	process/issue-20091.rs	jit crash (exit 101) (crash)
+run-pass	process/multi-panic.rs	jit crash (exit 101) (crash)
+run-pass	process/process-exit.rs	jit crash (exit 101) (crash)
+run-pass	process/process-status-inherits-stdin.rs	jit crash (exit 101) (crash)
+run-pass	process/sigpipe-should-be-ignored.rs	jit crash (exit 101) (crash)
+run-pass	process/try-wait.rs	jit crash (exit 101) (crash)
+run-pass	ptr_ops/ptr-swap-overlapping-regions.rs	check failed (exit 1)
+check-pass	reachable/expr_cast.rs	check failed (exit 1)
+run-pass	reachable/unreachable-code-diverging-expressions.rs	check failed (exit 1)
+run-pass	reborrow/reborrow-mutable-reference.rs	check failed (exit 1)
+check-pass	regions/issue-24085.rs	check failed (exit 1)
+run-pass	regions/regions-lub-ref-ref-rc.rs	check failed (exit 1)
+check-pass	repeat-expr/copy-check-deferred-before-fallback.rs	check failed (exit 1)
+check-pass	repeat-expr/dont-require-copy-on-infer.rs	check failed (exit 1)
+check-pass	resolve/slice-as-slice.rs	check failed (exit 1)
+run-pass	resolve/type-param-local-var-shadowing.rs	check failed (exit 1)
+run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/match-empty-array-allowed-without-eq-issue-62336.rs	check failed (exit 1)
+run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/phantom-data-is-structurally-matchable.rs	check failed (exit 1)
+run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-impl-termination.rs	jit exit 101 vs rustc 0
+run-pass	rfcs/rfc-2091-track-caller/track-caller-ffi.rs	jit exit 101 vs rustc 0
+run-pass	rfcs/rfc-2091-track-caller/tracked-trait-obj.rs	jit crash (exit 101) (crash)
+run-pass	rfcs/rfc-2151-raw-identifiers/attr.rs	check failed (exit 1)
+run-pass	rfcs/rfc-2151-raw-identifiers/items.rs	check failed (exit 1)
+check-pass	rfcs/rfc-2457-non-ascii-idents/idents-normalized.rs	check failed (exit 1)
+check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs	check failed (exit 1)
+check-pass	rfcs/rfc-2497-if-let-chains/chains-without-let.rs	check failed (exit 1)
+check-pass	rfcs/rfc-3348-c-string-literals/pre-2021-lexing.rs	check failed (exit 1)
+run-pass	runtime/atomic-print.rs	jit crash (exit 101) (crash)
+run-pass	runtime/rt-explody-panic-payloads.rs	jit crash (exit 101) (crash)
+run-pass	runtime/running-with-no-runtime.rs	jit exit 101 vs rustc 0
+build-pass	rust-2018/uniform-paths/prelude.rs	build failed (exit 1)
+check-pass	rust-2021/future-prelude-collision.rs	check failed (exit 1)
+check-pass	rust-2024/reserved-guarded-strings-migration.rs	check failed (exit 1)
+run-pass	self/ufcs-explicit-self.rs	check failed (exit 1)
+check-pass	single-use-lifetime/issue-117965.rs	check failed (exit 1)
+check-pass	sized/coinductive-1-gat.rs	check failed (exit 1)
+run-pass	specialization/soundness/partial_eq_range_inclusive.rs	check failed (exit 1)
+run-pass	specialization/soundness/partial_ord_slice.rs	check failed (exit 1)
+check-pass	static/raw-ref-deref-with-unsafe.rs	check failed (exit 1)
+check-pass	static/raw-ref-extern-static.rs	check failed (exit 1)
+check-pass	static/raw-ref-static-mut.rs	check failed (exit 1)
+run-pass	statics/static-promotion.rs	jit crash (exit 139) (crash)
+run-pass	stdlib-unit-tests/raw-fat-ptr.rs	check failed (exit 1)
+check-pass	str/str-escape.rs	check failed (exit 1)
+run-pass	structs-enums/align-enum.rs	jit crash (exit 101) (crash)
+run-pass	structs-enums/align-struct.rs	check failed (exit 1)
+run-pass	threads-sendsync/comm.rs	jit stdout mismatch
+run-pass	threads-sendsync/eprint-on-tls-drop.rs	jit crash (exit 101) (crash)
+run-pass	threads-sendsync/issue-24313.rs	jit crash (exit 101) (crash)
+run-pass	threads-sendsync/no-double-lock-same-thread.rs	jit crash (exit 101) (crash)
+check-pass	trait-bounds/issue-75961.rs	check failed (exit 1)
+check-pass	trait-bounds/issue-94999.rs	check failed (exit 1)
+run-pass	traits/clone-unwind-rc-cleanup.rs	jit crash (exit 101) (crash)
+check-pass	traits/const-traits/call-generic-method-nonconst-bound.rs	check failed (exit 1)
+check-pass	traits/const-traits/macro-dyn-const-2015.rs	check failed (exit 1)
+check-pass	traits/const-traits/macro-maybe-const-trait-bounds.rs	check failed (exit 1)
+check-pass	traits/dyn-drop-principal-with-projections.rs	check failed (exit 1)
+run-pass	traits/dyn-drop-principal.rs	check failed (exit 1)
+run-pass	traits/elaborate-type-region.rs	check failed (exit 1)
+run-pass	traits/inheritance/repeated-supertrait.rs	check failed (exit 1)
+run-pass	traits/issue-26339.rs	check failed (exit 1)
+run-pass	traits/issue-40085.rs	check failed (exit 1)
+run-pass	traits/item-inside-macro.rs	check failed (exit 1)
+check-pass	traits/next-solver/normalize/indirectly-constrained-term.rs	check failed (exit 1)
+check-pass	traits/object/redundant.rs	check failed (exit 1)
+build-pass	traits/object/with-self-in-projection-output-good.rs	build failed (exit 1)
+check-pass	traits/trait-associated-type-bounds-36839.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/basic.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/correct-supertrait-substitution.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/diamond.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/lifetime.rs	check failed (exit 1)
+build-pass	traits/trait-upcasting/mono-impossible.rs	build failed (exit 1)
+run-pass	traits/trait-upcasting/multiple-supertraits-modulo-normalization.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/struct.rs	check failed (exit 1)
+run-pass	traits/trait-upcasting/supertraits-modulo-inner-binder.rs	check failed (exit 1)
+run-pass	try-block/try-is-identifier-edition2015.rs	check failed (exit 1)
+check-pass	tuple/coercion-never.rs	check failed (exit 1)
+check-pass	tuple/never-to-any-coercion-in-collection-issue-100727.rs	check failed (exit 1)
+run-pass	type/issue-94187-verbose-type-name.rs	jit crash (exit 101) (revision normal) (crash)
+run-pass	type/type-name-basic.rs	jit crash (exit 101) (crash)
+run-pass	typeck/issue-18937-1.rs	check failed (exit 1)
+check-pass	typeck/issue-55810-must-typeck-match-pats-before-guards.rs	check failed (exit 1)
+run-pass	typeck/type-name-intrinsic-usage-61894.rs	jit crash (exit 101) (crash)
+run-pass	unboxed-closures/type-id-higher-rank.rs	jit crash (exit 101) (crash)
+run-pass	underscore-lifetime/basic-underscore-lifetime-elision.rs	check failed (exit 1)
+run-pass	uniform-paths/basic.rs	check failed (exit 1)
+run-pass	uniform-paths/macros-nested.rs	check failed (exit 1)
+run-pass	uniform-paths/macros.rs	check failed (exit 1)
+check-pass	uninhabited/diverging-guard.rs	check failed (exit 1)
+run-pass	union/union_destructure.rs	check failed (exit 1)
+check-pass	union/union_wild_or_wild.rs	check failed (exit 1)
+run-pass	union/union-drop-assign.rs	jit crash (exit 101) (crash)
+run-pass	union/union-modification.rs	check failed (exit 1)
+run-pass	union/union-pat-refutability.rs	check failed (exit 1)
+check-pass	unsafe/place-expr-safe.rs	check failed (exit 1)
+check-pass	unsized/issue-75899-but-gats.rs	check failed (exit 1)
+build-pass	unwind-abis/ffi-unwind-calls-lint.rs	build failed (exit 1)
+check-pass	variance/variance-use-contravariant-struct-2.rs	check failed (exit 1)
+check-pass	wf/unnormalized-projection-guides-inference.rs	check failed (exit 1)
+run-pass	where-clauses/obligation-error-propagation.rs	check failed (exit 1)
