@@ -97,13 +97,12 @@ fn build_poly_summary_inner(
     else {
         return SummaryKind::MonomorphicFallback;
     };
-    if sig.is_async
-        || (param_count == 0
-            && sig
-                .body
-                .tys
-                .iter()
-                .any(|ty| matches!(ty, crate::body::Ty::ImplTrait(..))))
+    if param_count == 0
+        && sig
+            .body
+            .tys
+            .iter()
+            .any(|ty| matches!(ty, crate::body::Ty::ImplTrait(..)))
     {
         return SummaryKind::MonomorphicFallback;
     }
@@ -159,6 +158,9 @@ fn build_poly_summary_inner(
         && let Err(err) = super::super::borrow::check(cx, item, (&body, &sig), src, &typed)
     {
         return SummaryKind::Error(crate::diag::format_error(cx.name(item), &err));
+    }
+    if sig.is_async {
+        return fallback_kind(poly.map(|poly| poly.method_traits).unwrap_or(pre_hints));
     }
     finalize_summary(cx, typed, poly, clean, param_count)
 }
