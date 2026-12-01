@@ -278,17 +278,20 @@ impl Image {
         cx: &mut crate::sema::Context<'_>,
         reached: &crate::sema::reach::Reached,
     ) -> Result<Executable> {
-        let state = lock(self.aot().context("image has no AOT recording")?);
+        let mut state = lock(self.aot().context("image has no AOT recording")?);
+        repair_foreign_host_libs(cx, reached, &mut state);
         let (debug_info, symbols, fn_align) =
             crate::with_cfg(|c| (c.debug_info, c.symbols, c.fn_align));
         let mut aot_roots = vec![lang_start, user_main];
+        let mut pre_exports: HashMap<usize, String> = HashMap::default();
         for (idx, (instance, _)) in reached.list.iter().enumerate() {
-            if idx != lang_start
-                && idx != user_main
-                && state.functions.get(idx).is_some_and(Option::is_some)
-                && export_name(cx, *instance).is_some()
+            if state.functions.get(idx).is_some_and(Option::is_some)
+                && let Some(name) = export_name(cx, *instance)
             {
-                aot_roots.push(idx);
+                pre_exports.insert(idx, name);
+                if idx != lang_start && idx != user_main {
+                    aot_roots.push(idx);
+                }
             }
         }
         let (live, vmask) = vdce::VtableMask::converge(cx, reached, &state.vtables, |vmask| {
@@ -298,6 +301,10 @@ impl Image {
             (live, fns, counts)
         });
         let mut exe = Executable::new(target);
+        exe.panic_abort = user_panic_abort(cx, reached, user_main);
+        if target.format == haste_codegen::Format::MachO {
+            collect_macho_frameworks(cx, reached, &live, &mut exe);
+        }
         let thread_slots: HashMap<usize, u64> = live
             .thread_slots
             .list
@@ -334,6 +341,9 @@ impl Image {
             thread_slots: &thread_slots,
         };
         let dict_bodies = emit_dict_bodies(&state, &live.order, (debug_info, fn_align), &mut exe)?;
+        exe.text.reserve(live.order.len().saturating_mul(64));
+        exe.relocs.reserve(live.order.len().saturating_mul(4));
+        exe.fn_starts.reserve(live.order.len());
         let fn_offs = emit_functions(
             &state,
             &live,
@@ -379,7 +389,7 @@ impl Image {
                     .collect(),
             );
         }
-        let syms = collect_exe_symbols(&live, &fn_offs, symbols, cx, reached);
+        let syms = collect_exe_symbols(&live, &fn_offs, symbols, &pre_exports, cx, reached);
         if !syms.is_empty() {
             exe.symbols(syms);
         }
@@ -426,6 +436,7 @@ fn collect_exe_symbols(
     live: &AotReach,
     fn_offs: &[Option<u32>],
     include_locals: bool,
+    pre_exports: &HashMap<usize, String>,
     cx: &mut crate::sema::Context<'_>,
     reached: &crate::sema::reach::Reached,
 ) -> Vec<ExeSymbol> {
@@ -436,13 +447,11 @@ fn collect_exe_symbols(
         let Some(off) = fn_offs[index] else {
             continue;
         };
-        if let Some((instance, _)) = reached.list.get(index)
-            && let Some(name) = export_name(cx, *instance)
-        {
+        if let Some(name) = pre_exports.get(&index) {
             if seen_exports.insert(name.clone()) {
                 out.push(ExeSymbol {
                     offset: off,
-                    name,
+                    name: name.clone(),
                     exported: true,
                 });
             }
@@ -465,4 +474,282 @@ fn collect_exe_symbols(
         }
     }
     out
+}
+
+fn rustflags_panic_abort() -> Option<bool> {
+    let flags: Vec<String> = if let Some(raw) = crate::process_env_var("CARGO_ENCODED_RUSTFLAGS") {
+        if raw.is_empty() {
+            Vec::new()
+        } else {
+            raw.split('\x1f').map(str::to_owned).collect()
+        }
+    } else if let Some(raw) = crate::process_env_var("RUSTFLAGS") {
+        raw.split_whitespace().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+    let mut abort = None;
+    let mut expect_c_arg = false;
+    for flag in &flags {
+        let opt = if expect_c_arg {
+            expect_c_arg = false;
+            Some(flag.as_str())
+        } else if flag == "-C" || flag == "--codegen" {
+            expect_c_arg = true;
+            None
+        } else {
+            flag.strip_prefix("-C")
+                .or_else(|| flag.strip_prefix("--codegen="))
+        };
+        if let Some(opt) = opt {
+            match opt {
+                "panic=abort" => abort = Some(true),
+                "panic=unwind" => abort = Some(false),
+                _ => {}
+            }
+        }
+    }
+    abort
+}
+
+fn user_panic_abort(
+    cx: &crate::sema::Context<'_>,
+    reached: &crate::sema::reach::Reached,
+    user_main: usize,
+) -> bool {
+    if let Some(abort) = rustflags_panic_abort() {
+        return abort;
+    }
+    let release =
+        crate::config::Config::current().profile == crate::outline::tree::Profile::Release;
+    let main_krate = reached
+        .list
+        .get(user_main)
+        .map(|((item, _), _)| item.krate as usize);
+    let manifest_dir = main_krate
+        .into_iter()
+        .chain(0..cx.outline.crates.len())
+        .filter(|&k| !cx.outline.crates[k].env.fixed)
+        .find_map(|k| {
+            cx.outline.crates[k]
+                .env
+                .vars
+                .iter()
+                .find(|(key, _)| key == "CARGO_MANIFEST_DIR")
+                .map(|(_, val)| std::path::Path::new(val.as_str()))
+        });
+    manifest_dir.is_some_and(|dir| {
+        crate::graph::manifest::profile_panic_for(dir, release).as_deref() == Some("abort")
+    })
+}
+
+fn crate_fallback_lib(
+    cx: &crate::sema::Context<'_>,
+    item: crate::names::ItemRef,
+    name: &str,
+) -> Option<String> {
+    if let Some(explicit) = cx.link_lib(item) {
+        return Some(explicit);
+    }
+    let libs = cx.crate_link_libs(item.krate);
+    if libs.is_empty() {
+        return None;
+    }
+    #[cfg(target_vendor = "apple")]
+    if crate::image::in_apple_libsystem(name) {
+        return None;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    if HostSymbol::resolve_for_lib(name, None, false).is_some() {
+        return None;
+    }
+    libs.iter()
+        .find(|lib| HostSymbol::resolve_for_lib(name, Some(lib), false).is_some())
+        .cloned()
+        .or_else(|| libs.first().cloned())
+}
+
+fn repair_foreign_host_libs(
+    cx: &crate::sema::Context<'_>,
+    reached: &crate::sema::reach::Reached,
+    state: &mut AotState,
+) {
+    for (&idx, sym) in &mut state.foreign_fns {
+        if let HostSymbol::Dynamic { name, lib } = sym
+            && lib.is_none()
+            && let Some(((item, _), _)) = reached.list.get(idx)
+            && let Some(found) = crate_fallback_lib(cx, *item, name)
+        {
+            *lib = Some(found.into_boxed_str());
+        }
+    }
+    for (&idx, entry) in &mut state.statics {
+        if let AotStatic::Foreign {
+            host: Some(HostSymbol::Dynamic { name, lib }),
+            ..
+        } = entry
+            && lib.is_none()
+            && let Some(((item, _), _)) = reached.list.get(idx)
+            && let Some(found) = crate_fallback_lib(cx, *item, name)
+        {
+            *lib = Some(found.into_boxed_str());
+        }
+    }
+}
+
+fn push_macho_framework_path(exe: &mut Executable, raw: &str) {
+    if let Some(path) = crate::aot::Plan::macho_framework_path(raw)
+        && !exe.extra_libs.contains(&path)
+    {
+        exe.extra_libs.push(path);
+    }
+}
+
+fn collect_macho_frameworks(
+    cx: &crate::sema::Context<'_>,
+    reached: &crate::sema::reach::Reached,
+    live: &AotReach,
+    exe: &mut Executable,
+) {
+    let mut seen_crates = vec![false; cx.outline.crates.len()];
+    let mut queue = Vec::new();
+    for &idx in &live.order {
+        if let Some(((item, _), _)) = reached.list.get(idx) {
+            let k = item.krate as usize;
+            if let Some(slot) = seen_crates.get_mut(k)
+                && !*slot
+            {
+                *slot = true;
+                queue.push(k);
+            }
+        }
+    }
+    while let Some(k) = queue.pop() {
+        if let Some(script) = &cx.outline.crates[k].env.script {
+            for (kind, name) in script.link_libs() {
+                if kind == crate::graph::script::LinkKind::Framework {
+                    let fw = name.trim().trim_end_matches(".framework");
+                    if !fw.is_empty() {
+                        push_macho_framework_path(exe, &format!("framework={fw}"));
+                    }
+                }
+            }
+        }
+        for raw in cx.crate_link_libs(k as u32) {
+            push_macho_framework_path(exe, raw);
+        }
+        for &(_, dep) in &cx.outline.deps[k] {
+            if let Some(slot) = seen_crates.get_mut(dep)
+                && !*slot
+            {
+                *slot = true;
+                queue.push(dep);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::{Crate as NamesCrate, ItemRef, Names, Symbols};
+    use crate::outline::tree::{Crate, File, Files};
+    use crate::outline::{Outline, Role, Root};
+    use crate::sema::reach::Reached;
+    use crate::sema::substs::Substs;
+    use crate::sema::{Cache, Context};
+
+    #[test]
+    fn collect_macho_frameworks_and_repair_foreign_libs_use_crate_link_libs() {
+        let src = crate::outline::source::Source::parse(
+            std::path::PathBuf::from("lib.rs"),
+            "extern \"C\" { fn CFTimeZoneCopySystem(); fn free(); }".to_owned(),
+        )
+        .expect("parse source");
+        let items = crate::outline::scan::scan(&src).expect("scan source");
+        let tree = Crate {
+            files: vec![std::sync::Arc::new(File::new(src, items, false))],
+            link_libs: vec!["framework=CoreFoundation".to_owned()],
+            ..Crate::default()
+        };
+        let outline = Outline {
+            roots: vec![Root {
+                unit: 0,
+                name: "core_foundation_sys".to_owned(),
+                path: std::path::PathBuf::from("lib.rs"),
+                role: Role::Lib,
+                edition: "2021".to_owned(),
+                proc_macro: false,
+            }],
+            crates: vec![tree],
+            deps: vec![Vec::new()],
+            cache: Files::default(),
+            procs: HashMap::default(),
+            pins: vec![None],
+        };
+        let names = Names {
+            crates: vec![NamesCrate::default()],
+            symbols: Symbols::default(),
+        };
+        let cx = Context::new(&outline, &names, Cache::default());
+        let mut reached = Reached::default();
+        let cf_item = ItemRef {
+            krate: 0,
+            file: 0,
+            item: 0,
+        };
+        let free_item = ItemRef {
+            krate: 0,
+            file: 0,
+            item: 1,
+        };
+        reached
+            .list
+            .push(((cf_item, Substs::EMPTY), Err(String::new())));
+        reached
+            .list
+            .push(((free_item, Substs::EMPTY), Err(String::new())));
+
+        let mut state = AotState::new(2).into_inner().expect("aot state");
+        state.foreign_fns.insert(
+            0,
+            HostSymbol::Dynamic {
+                name: "CFTimeZoneCopySystem".into(),
+                lib: None,
+            },
+        );
+        state.foreign_fns.insert(
+            1,
+            HostSymbol::Dynamic {
+                name: "free".into(),
+                lib: None,
+            },
+        );
+        repair_foreign_host_libs(&cx, &reached, &mut state);
+
+        assert_eq!(
+            state.foreign_fns.get(&0),
+            Some(&HostSymbol::Dynamic {
+                name: "CFTimeZoneCopySystem".into(),
+                lib: Some("framework=CoreFoundation".into()),
+            })
+        );
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(
+            state.foreign_fns.get(&1),
+            Some(&HostSymbol::Dynamic {
+                name: "free".into(),
+                lib: None,
+            })
+        );
+
+        let mut live = AotReach::new(2, &[0]);
+        live.order.push(0);
+        let mut exe = Executable::new(haste_codegen::Target::host());
+        collect_macho_frameworks(&cx, &reached, &live, &mut exe);
+        assert_eq!(
+            exe.extra_libs,
+            vec!["/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"]
+        );
+    }
 }
