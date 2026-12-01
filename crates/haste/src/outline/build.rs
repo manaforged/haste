@@ -39,7 +39,6 @@ const INERT: &[&str] = &[
     "must_use",
     "doc",
     "repr",
-    "test",
     "ignore",
     "should_panic",
     "deprecated",
@@ -181,38 +180,24 @@ impl<'a> Loader<'a> {
 }
 
 impl Loader<'_> {
-    /// Reads the declared module `module` as `load` does, and after the root module adds the `#[macro_use]` extern crates it names.
+    /// Reads the declared module `module` as `load` does.
     pub fn load_module(&mut self, module: usize) -> Result<()> {
-        self.load(module)?;
-        if module == 0 {
-            self.macro_use_externs();
-        }
-        Ok(())
+        self.load(module)
     }
 
-    fn macro_use_externs(&mut self) {
-        let Some(file) = self
-            .out
-            .modules
-            .first()
-            .filter(|root| root.loaded())
-            .map(|root| self.out.files[root.file].clone())
-        else {
+    fn register_macro_use(&mut self, src: &Source, item: &Item) {
+        let Some(pos) = (item.start..item.end).find(|&tok| src.text(tok) == "crate") else {
             return;
         };
-        let externs = file.items.items.iter().filter(|item| {
-            item.kind == ItemKind::ExternCrate
-                && item.parent.is_none()
-                && item.attrs.contains(&Attr::MacroUse)
-        });
-        for item in externs {
-            let name = file.source.text(item.start + 2);
-            let Some(&(_, at)) = self.deps.iter().find(|(dep, _)| dep == name) else {
-                continue;
-            };
-            if !self.out.macro_use.contains(&at) {
-                self.out.macro_use.push(at);
-            }
+        if pos + 1 >= item.end {
+            return;
+        }
+        let name = crate::names::plain(src.text(pos + 1));
+        let Some(&(_, at)) = self.deps.iter().find(|(dep, _)| dep == name) else {
+            return;
+        };
+        if !self.out.macro_use.contains(&at) {
+            self.out.macro_use.push(at);
         }
     }
 
@@ -312,6 +297,21 @@ impl Loader<'_> {
             }
             ItemKind::Impl => self.impl_block(index, module, at, file)?,
             ItemKind::Trait => self.trait_block(index, module, at, file)?,
+            ItemKind::ExternCrate
+                if self
+                    .out
+                    .env
+                    .has_attr(&item.attrs, &|a| matches!(a, Attr::MacroUse)) =>
+            {
+                self.register_macro_use(&file.source, item);
+            }
+            ItemKind::ExternBlock if !item.attrs.is_empty() => {
+                if let Some(lib) = super::attr::link_name(&file.source, &item.attrs, &self.out.env)
+                    && !self.out.link_libs.contains(&lib)
+                {
+                    self.out.link_libs.push(lib);
+                }
+            }
             ItemKind::Struct | ItemKind::Enum | ItemKind::Union => {
                 self.derive(file, module, (at, item))?;
             }
@@ -325,28 +325,39 @@ impl Loader<'_> {
         if !ATTRIBUTED.contains(&item.kind) {
             return;
         }
+        self.collect_attr_sites(file, module, at, &item.attrs);
+    }
+
+    fn collect_attr_sites(&mut self, file: &Arc<File>, module: usize, at: u32, attrs: &[Attr]) {
         let src = &file.source;
-        for attr in &item.attrs {
-            let Attr::Other(first) = *attr else { continue };
-            let absolute = src.kind(first) == TokenKind::Colon
-                && src.kind(first + 1) == TokenKind::Colon
-                && src.kind(first + 2) == TokenKind::Ident;
-            if !absolute && inert(src.text(first)) {
-                continue;
+        for attr in attrs {
+            match attr {
+                Attr::CfgAttr(cfg, inner) if self.out.env.eval(cfg) == Truth::Yes => {
+                    self.collect_attr_sites(file, module, at, inner);
+                }
+                &Attr::Other(first) => {
+                    let absolute = src.kind(first) == TokenKind::Colon
+                        && src.kind(first + 1) == TokenKind::Colon
+                        && src.kind(first + 2) == TokenKind::Ident;
+                    if !absolute && inert(src.text(first)) {
+                        continue;
+                    }
+                    let mut last = if absolute { first + 2 } else { first };
+                    while src.kind(last + 1) == TokenKind::Colon
+                        && src.kind(last + 2) == TokenKind::Colon
+                        && src.kind(last + 3) == TokenKind::Ident
+                    {
+                        last += 3;
+                    }
+                    self.out.attributed.push(Held {
+                        file: file.clone(),
+                        owner: module,
+                        at,
+                        path: (first, last),
+                    });
+                }
+                _ => {}
             }
-            let mut last = if absolute { first + 2 } else { first };
-            while src.kind(last + 1) == TokenKind::Colon
-                && src.kind(last + 2) == TokenKind::Colon
-                && src.kind(last + 3) == TokenKind::Ident
-            {
-                last += 3;
-            }
-            self.out.attributed.push(Held {
-                file: file.clone(),
-                owner: module,
-                at,
-                path: (first, last),
-            });
         }
     }
 

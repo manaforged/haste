@@ -208,24 +208,28 @@ impl Outline {
                 .collect();
             self.load_many(&modules)?;
         }
+        self.retry_waiting()?;
         Ok(())
     }
 
-    /// Reads crate `krate` and every crate that depends on it again from their roots after files of `krate` changed outside function bodies, and returns those crates.
-    pub fn reload(&mut self, krate: usize) -> Result<Vec<usize>> {
-        let mut seen = vec![false; self.deps.len()];
-        let crates = dependents_of(&self.users(), &mut seen, [krate]);
-        let paths: Vec<PathBuf> = crates
-            .iter()
-            .flat_map(|&at| {
-                self.crates[at]
-                    .files
-                    .iter()
-                    .map(|file| file.source.path.clone())
-            })
-            .collect();
-        self.cache.forget(&paths);
-        for &at in &crates {
+    fn reload_masked(
+        &mut self,
+        mask: &[bool],
+        crates: &[usize],
+        changed_paths: &[PathBuf],
+    ) -> Result<()> {
+        let mut forget: Vec<PathBuf> = changed_paths.to_vec();
+        for &at in crates {
+            for file in &self.crates[at].files {
+                if !file.expanded {
+                    forget.push(file.source.path.clone());
+                }
+            }
+        }
+        forget.sort();
+        forget.dedup();
+        self.cache.forget(&forget);
+        for &at in crates {
             let env = std::mem::take(&mut self.crates[at].env);
             self.crates[at] = Crate {
                 env,
@@ -233,9 +237,94 @@ impl Outline {
                 ..Crate::default()
             };
         }
-        self.procs.retain(|(run, _), _| !seen[run.krate as usize]);
-        crates.iter().try_for_each(|&at| self.load_crate(at))?;
-        Ok(crates)
+        self.procs.retain(|(run, _), _| !mask[run.krate as usize]);
+        self.load_selected(mask)?;
+        self.retry_waiting()?;
+        Ok(())
+    }
+
+    /// Reads `edited` crates (and their dependents only when a proc-macro crate or unexpanded macro definition changed), loading in parallel.
+    pub(crate) fn reload_edited(
+        &mut self,
+        edited: &[u32],
+        changed_paths: &[PathBuf],
+    ) -> Result<Vec<usize>> {
+        let mut edited_crates: Vec<usize> = edited
+            .iter()
+            .map(|&k| k as usize)
+            .filter(|&k| k < self.crates.len())
+            .collect();
+        edited_crates.sort_unstable();
+        edited_crates.dedup();
+        if edited_crates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let any_proc = edited_crates.iter().any(|&k| self.roots[k].proc_macro);
+        if !any_proc {
+            let old_states: Vec<CrateMacroState> = edited_crates
+                .iter()
+                .map(|&k| crate_macro_state(&self.crates[k]))
+                .collect();
+            let mut edited_mask = vec![false; self.deps.len()];
+            for &at in &edited_crates {
+                edited_mask[at] = true;
+            }
+            self.reload_masked(&edited_mask, &edited_crates, changed_paths)?;
+            let unchanged = edited_crates.iter().zip(&old_states).all(|(&k, old)| {
+                let tree = &self.crates[k];
+                tree.errors.is_empty() && tree.missing.is_empty() && crate_macro_state(tree) == *old
+            });
+            if unchanged {
+                return Ok(edited_crates);
+            }
+            return self.reload_dependents_inner(&edited_crates, changed_paths, false);
+        }
+        self.reload_dependents_inner(&edited_crates, changed_paths, true)
+    }
+
+    /// Reloads transitive dependents of `edited` without re-parsing `edited` itself, returning all affected crates.
+    pub(crate) fn reload_dependents(
+        &mut self,
+        edited: &[u32],
+        changed_paths: &[PathBuf],
+    ) -> Result<Vec<usize>> {
+        let mut edited_crates: Vec<usize> = edited
+            .iter()
+            .map(|&k| k as usize)
+            .filter(|&k| k < self.crates.len())
+            .collect();
+        edited_crates.sort_unstable();
+        edited_crates.dedup();
+        if edited_crates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reload_dependents_inner(&edited_crates, changed_paths, false)
+    }
+
+    fn reload_dependents_inner(
+        &mut self,
+        edited_crates: &[usize],
+        changed_paths: &[PathBuf],
+        include_edited: bool,
+    ) -> Result<Vec<usize>> {
+        let mut seen = vec![false; self.deps.len()];
+        let all_crates = dependents_of(&self.users(), &mut seen, edited_crates.iter().copied());
+        if include_edited {
+            self.reload_masked(&seen, &all_crates, changed_paths)?;
+            return Ok(all_crates);
+        }
+        let mut dep_only = Vec::new();
+        for &at in &all_crates {
+            if edited_crates.binary_search(&at).is_ok() {
+                seen[at] = false;
+            } else {
+                dep_only.push(at);
+            }
+        }
+        if !dep_only.is_empty() {
+            self.reload_masked(&seen, &dep_only, &[])?;
+        }
+        Ok(all_crates)
     }
 
     /// Reads every module of crate `krate`, as a lookup over all of a crate's impls needs.
@@ -455,5 +544,53 @@ impl Outline {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CrateMacroState {
+    macro_use: Vec<usize>,
+    exports: Vec<(String, usize, usize)>,
+    files: Vec<(PathBuf, bool, Vec<(String, bool, Vec<String>)>)>,
+}
+
+fn crate_macro_state(tree: &Crate) -> CrateMacroState {
+    let mut exports: Vec<(String, usize, usize)> = tree
+        .exports
+        .iter()
+        .filter(|(_, def)| !def.file.expanded)
+        .map(|(name, def)| (name.clone(), def.krate, def.rules.len()))
+        .collect();
+    exports.sort();
+    let mut files: Vec<(PathBuf, bool, Vec<(String, bool, Vec<String>)>)> = tree
+        .files
+        .iter()
+        .filter(|f| !f.expanded)
+        .map(|file| {
+            let has_macro_use = file.items.inner.contains(&item::Attr::MacroUse);
+            let mut defs = Vec::new();
+            for entry in &file.items.items {
+                if matches!(entry.kind, ItemKind::MacroRules | ItemKind::Macro) {
+                    let name = entry
+                        .name
+                        .map_or_else(String::new, |at| file.source.text(at).to_owned());
+                    let is_export = entry
+                        .attrs
+                        .iter()
+                        .any(|attr| matches!(attr, item::Attr::MacroExport(_)));
+                    let tokens = (entry.lead..entry.end)
+                        .map(|at| file.source.text(at).to_owned())
+                        .collect();
+                    defs.push((name, is_export, tokens));
+                }
+            }
+            (file.source.path.clone(), has_macro_use, defs)
+        })
+        .collect();
+    files.sort();
+    CrateMacroState {
+        macro_use: tree.macro_use.clone(),
+        exports,
+        files,
     }
 }
