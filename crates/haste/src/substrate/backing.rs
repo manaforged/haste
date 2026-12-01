@@ -1,9 +1,11 @@
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::fs::File;
+#[cfg(unix)]
+use std::io;
 #[cfg(not(unix))]
 use std::io::Read as _;
-use std::io::{self, Write as _};
+use std::io::Write as _;
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]

@@ -10,7 +10,6 @@ use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 
 /// Control byte sent over a daemon socket to check liveness without running a request.
-#[cfg(unix)]
 pub(super) const PING_BYTE: u8 = 0xFE;
 
 /// Control byte sent over a daemon socket asking the server to shut down cleanly.

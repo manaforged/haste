@@ -116,7 +116,7 @@ pub(super) fn run_executables(
                 continue;
             };
             let start = Start::Executable(exe.clone());
-            match super::job(workspace, targets, unit, &start, ran) {
+            match job(workspace, targets, unit, &start, ran) {
                 Ok(script) => batch.push((unit, exe.clone(), script)),
                 Err(failure) => {
                     locks.remove(&unit);
@@ -165,7 +165,7 @@ pub(super) fn run_executables(
                     .map_err(|error| {
                         Failure::from(format!("printed output that is not UTF-8: {error}"))
                     })
-                    .and_then(|text| super::finished(workspace, unit, &script, &text)),
+                    .and_then(|text| finished(workspace, unit, &script, &text)),
                 Ok((status, _)) => {
                     binary::distrust(workspace, unit);
                     Err(Failure {
@@ -193,4 +193,160 @@ pub(super) fn run_executables(
         }
     }
     Ok(outcome)
+}
+
+#[cfg(not(unix))]
+type AotWaveCtx<'a> = (
+    &'a Workspace,
+    &'a Targets,
+    &'a ScriptDag,
+    &'a mut HashMap<usize, store::Lock>,
+    &'a mut Ran,
+);
+
+#[cfg(not(unix))]
+type AotWaveInput<'a> = (
+    &'a [usize],
+    &'a [usize],
+    HashMap<usize, PathBuf>,
+    HashMap<usize, PathBuf>,
+);
+
+#[cfg(not(unix))]
+pub(super) fn run_aot_wave(
+    (workspace, targets, dag, locks, ran): AotWaveCtx<'_>,
+    (units, slow_units, fast_exec, unit_dirs): AotWaveInput<'_>,
+) -> Result<Outcome> {
+    let outer_cfg = crate::config();
+    let outer_targets = Targets {
+        target: targets.target.clone(),
+        host: targets.host.clone(),
+    };
+    let host_targets = Targets {
+        target: targets.host.clone(),
+        host: targets.host.clone(),
+    };
+    let (executables, mut compile_failures) = binary::with_script_profile(|| -> Result<_> {
+        let mut compilation = crate::macros::load_eager(workspace, &host_targets, slow_units)?;
+        let scripts: Vec<(usize, usize)> = compilation
+            .outline
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| root.role == crate::outline::Role::Script)
+            .map(|(krate, root)| (root.unit, krate))
+            .collect();
+        let binaries = binary::Binaries::new(
+            workspace,
+            &compilation.outline,
+            &scripts,
+            unit_dirs,
+            Arc::clone(&outer_cfg),
+            Targets {
+                target: outer_targets.target.clone(),
+                host: outer_targets.host.clone(),
+            },
+        );
+        let mut executables = fast_exec;
+        let mut failures: Outcome = Vec::new();
+        let mut to_build = Vec::new();
+        for &(unit, krate) in &scripts {
+            match binaries.kept(workspace, unit) {
+                binary::Kept::Executable(path) => {
+                    executables.insert(unit, path);
+                }
+                binary::Kept::Missing | binary::Kept::Failed => to_build.push((unit, krate)),
+            }
+        }
+        let user_scripts = to_build
+            .iter()
+            .filter(|&&(unit, _)| !workspace.packages[workspace.graph.units[unit].package].sysroot)
+            .count();
+        if user_scripts > 0 {
+            eprintln!(
+                "haste: building {user_scripts} build script{}...",
+                if user_scripts == 1 { "" } else { "s" }
+            );
+        }
+        for (unit, krate) in to_build {
+            match binaries.build_locked(workspace, &mut compilation, unit, krate)? {
+                Ok(path) => {
+                    executables.insert(unit, path);
+                }
+                Err(error) => failures.push((unit, Err(Failure::from(error)))),
+            }
+        }
+        Ok((executables, failures))
+    })?;
+    let runnable: Vec<usize> = units
+        .iter()
+        .copied()
+        .filter(|unit| executables.contains_key(unit))
+        .collect();
+    let mut outcome = if runnable.is_empty() {
+        Outcome::new()
+    } else {
+        run_executables(workspace, &outer_targets, dag, &runnable, &executables, locks, ran)?
+    };
+    for (unit, _) in &compile_failures {
+        locks.remove(unit);
+    }
+    outcome.append(&mut compile_failures);
+    Ok(outcome)
+}
+
+/// The output of a script that exited cleanly, kept in the store for later runs.
+pub(super) fn finished(
+    workspace: &Workspace,
+    unit: usize,
+    job: &Script,
+    text: &str,
+) -> Result<Arc<crate::graph::script::Output>, Failure> {
+    let output = crate::graph::script::Output::parse(text);
+    if !output.errors.is_empty() {
+        return Err(Failure {
+            error: output.errors.join("\n"),
+            broken: None,
+            interrupted: false,
+            fatal: true,
+        });
+    }
+    if let Err(error) = store::keep(workspace, unit, &job.vars, text) {
+        eprintln!(
+            "cannot keep the output of {}'s build script: {error}",
+            super::package_name(workspace, unit)
+        );
+    }
+    Ok(Arc::new(output))
+}
+
+pub(super) fn job(
+    workspace: &Workspace,
+    targets: &Targets,
+    unit: usize,
+    start: &Start,
+    ran: &Ran,
+) -> Result<Script, Failure> {
+    let entry = match start {
+        #[cfg(unix)]
+        Start::Jit([start, main]) => (*start, *main),
+        Start::Executable(_) => (0, 0),
+    };
+    let dir = store::dir(workspace, unit);
+    let made =
+        store::forget(workspace, unit).and_then(|()| std::fs::create_dir_all(dir.join(super::OUT)));
+    made.map_err(|error| Failure::from(format!("cannot make {}: {error}", dir.display())))?;
+    let vars = crate::graph::script::script_vars(
+        workspace,
+        targets,
+        unit,
+        &super::metadata(workspace, unit, ran),
+    );
+    let package = &workspace.packages[workspace.graph.units[unit].package].manifest;
+    Ok(Script {
+        entry,
+        vars,
+        dir: package.dir.clone(),
+        log: dir.join("stderr"),
+    })
 }

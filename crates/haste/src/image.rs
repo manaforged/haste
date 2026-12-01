@@ -19,7 +19,9 @@ pub(crate) use aot::cache as aot_cache;
 pub(super) use backend::ImageBackend;
 pub use backend::ImageMode;
 pub use expand::{Job, run_macros};
-pub use lazy::{Driver, Ended, Jit, Program, ReloadError, entries, evaluator, serve};
+#[cfg(unix)]
+pub use lazy::{Driver, Ended, entries, serve};
+pub use lazy::{Jit, Program, ReloadError, evaluator};
 pub(crate) use run::interrupted;
 #[cfg(unix)]
 pub(crate) use run::{close_on_exec, fork_child, pipe, wait};

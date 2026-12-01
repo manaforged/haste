@@ -7,9 +7,13 @@ use anyhow::Result;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::graph::manifest::Kind;
-use crate::graph::script::{self, ChildEnv, Output, apply_client_env, prepare_client_env};
+use crate::graph::script::{self, Output};
+#[cfg(unix)]
+use crate::graph::script::{ChildEnv, apply_client_env, prepare_client_env};
 use crate::graph::{Targets, Workspace, store};
+#[cfg(unix)]
 use crate::image::{self, Driver, Ended, Jit, Script};
+#[cfg(unix)]
 use crate::outline::Role;
 
 mod binary;
@@ -17,8 +21,10 @@ mod fast;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
 use binary::{Binaries, Kept};
-use fast::WaveQueue;
+#[cfg(unix)]
+use fast::{WaveQueue, finished, job};
 
 const OUT: &str = "out";
 
@@ -446,6 +452,7 @@ type Outcome = Vec<(usize, Result<Arc<Output>, Failure>)>;
 
 /// How a script starts: its declared `lang_start` and `main` in children that compile each function on its first call, or its kept executable.
 enum Start {
+    #[cfg(unix)]
     Jit([usize; 2]),
     Executable(std::path::PathBuf),
 }
@@ -474,7 +481,13 @@ fn run(
     if slow_units.is_empty() {
         return fast::run_executables(workspace, targets, dag, units, &fast_exec, locks, ran);
     }
-
+    #[cfg(not(unix))]
+    return fast::run_aot_wave(
+        (workspace, targets, dag, locks, ran),
+        (units, &slow_units, fast_exec, unit_dirs),
+    );
+    #[cfg(unix)]
+    {
     let outer_cfg = crate::config();
     let outer_targets = Targets {
         target: targets.target.clone(),
@@ -620,8 +633,10 @@ fn run(
         }
         Ok(outcome)
     })
+    }
 }
 
+#[cfg(unix)]
 struct Runs<'w, 'l> {
     workspace: &'w Workspace,
     targets: &'w Targets,
@@ -640,6 +655,7 @@ struct Runs<'w, 'l> {
     client_env: Option<ChildEnv>,
 }
 
+#[cfg(unix)]
 impl Runs<'_, '_> {
     fn next(&mut self) -> Option<(usize, Result<Start, String>)> {
         let unit = self.queue.pop_ready(self.running.is_empty())?;
@@ -653,6 +669,7 @@ impl Runs<'_, '_> {
     }
 }
 
+#[cfg(unix)]
 impl Driver for Runs<'_, '_> {
     fn start(&mut self, demand: &mut Jit) -> Result<()> {
         while self.running.len() < crate::jobs() {
@@ -743,53 +760,4 @@ impl Driver for Runs<'_, '_> {
         self.outcome.push((unit, result));
         Ok(())
     }
-}
-
-/// The output of a script that exited cleanly, kept in the store for later runs.
-fn finished(
-    workspace: &Workspace,
-    unit: usize,
-    job: &Script,
-    text: &str,
-) -> Result<Arc<Output>, Failure> {
-    let output = Output::parse(text);
-    if !output.errors.is_empty() {
-        return Err(Failure {
-            error: output.errors.join("\n"),
-            broken: None,
-            interrupted: false,
-            fatal: true,
-        });
-    }
-    if let Err(error) = store::keep(workspace, unit, &job.vars, text) {
-        eprintln!(
-            "cannot keep the output of {}'s build script: {error}",
-            package_name(workspace, unit)
-        );
-    }
-    Ok(Arc::new(output))
-}
-
-fn job(
-    workspace: &Workspace,
-    targets: &Targets,
-    unit: usize,
-    start: &Start,
-    ran: &Ran,
-) -> Result<Script, Failure> {
-    let entry = match start {
-        Start::Jit([start, main]) => (*start, *main),
-        Start::Executable(_) => (0, 0),
-    };
-    let dir = store::dir(workspace, unit);
-    let made = store::forget(workspace, unit).and_then(|()| std::fs::create_dir_all(dir.join(OUT)));
-    made.map_err(|error| Failure::from(format!("cannot make {}: {error}", dir.display())))?;
-    let vars = script::script_vars(workspace, targets, unit, &metadata(workspace, unit, ran));
-    let package = &workspace.packages[workspace.graph.units[unit].package].manifest;
-    Ok(Script {
-        entry,
-        vars,
-        dir: package.dir.clone(),
-        log: dir.join("stderr"),
-    })
 }

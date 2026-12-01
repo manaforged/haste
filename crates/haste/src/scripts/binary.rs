@@ -18,6 +18,9 @@ use crate::outline::Outline;
 use crate::outline::tree::Profile;
 use crate::substrate::{Backing, CrateHashes};
 
+#[cfg(windows)]
+const EXECUTABLE: &str = "script.exe";
+#[cfg(not(windows))]
 const EXECUTABLE: &str = "script";
 const KEY: &str = "script.key";
 const FAST: &str = "script.fast";
@@ -353,9 +356,10 @@ impl Binaries {
         outer_cfg: Arc<Config>,
         outer_targets: Targets,
     ) -> Binaries {
-        if !scripts
-            .iter()
-            .any(|&(unit, _)| dirs.get(&unit).is_some_and(|dir| dir_ran_before(dir)))
+        if cfg!(unix)
+            && !scripts
+                .iter()
+                .any(|&(unit, _)| dirs.get(&unit).is_some_and(|dir| dir_ran_before(dir)))
         {
             return Binaries {
                 keys: HashMap::default(),
@@ -456,12 +460,27 @@ impl Binaries {
         unit: usize,
         krate: usize,
     ) -> std::io::Result<()> {
-        let Some(&key) = self.keys.get(&unit) else {
+        if !self.keys.contains_key(&unit) {
             return Ok(());
-        };
-        let dir = self.unit_dir(workspace, unit);
+        }
         let _lock =
             crate::with_config(Arc::clone(&self.outer_cfg), || store::lock(workspace, unit))?;
+        self.build_locked(workspace, compilation, unit, krate)
+            .map(|_| ())
+    }
+
+    /// Compiles `unit`'s script ahead of time into the store while the caller already holds `unit`'s lock.
+    pub(super) fn build_locked(
+        &self,
+        workspace: &Workspace,
+        compilation: &mut Compilation,
+        unit: usize,
+        krate: usize,
+    ) -> std::io::Result<Result<PathBuf, String>> {
+        let Some(&key) = self.keys.get(&unit) else {
+            return Ok(Err("missing script cache key".to_owned()));
+        };
+        let dir = self.unit_dir(workspace, unit);
         let executable = dir.join(EXECUTABLE);
         store::remove(&dir.join(KEY))?;
         store::remove(&dir.join(FAST))?;
@@ -472,7 +491,7 @@ impl Binaries {
             .main(krate)
             .ok_or_else(|| anyhow::anyhow!("no `fn main`"))
             .and_then(|main| crate::build::emit_main(workspace, compilation, main, &staged));
-        match built {
+        let outcome = match built {
             Ok(()) => {
                 std::fs::rename(&staged, &executable)?;
                 let meta = crate::with_config(Arc::clone(&self.outer_cfg), || {
@@ -481,15 +500,20 @@ impl Binaries {
                 let files = collect_closure_files(&compilation.outline, krate, true);
                 let fast_envs = collect_closure_envs(&compilation.outline, krate, &FAST_MAGIC);
                 drop(write_fast_manifest(&dir, meta, &files, &fast_envs));
+                Ok(executable)
             }
-            Err(_) => store::remove(&staged)?,
-        }
+            Err(error) => {
+                store::remove(&staged)?;
+                Err(format!("{error:#}"))
+            }
+        };
         let included = collect_closure_files(&compilation.outline, krate, false);
         let key_envs = collect_closure_envs(&compilation.outline, krate, &KEY_MAGIC);
-        match encode_watch_manifest(KEY_MAGIC, KEY_VERSION, key, &included, &key_envs) {
-            Some(bytes) => store::write_new_bytes(&dir.join(KEY), &bytes),
-            None => Ok(()),
+        if let Some(bytes) = encode_watch_manifest(KEY_MAGIC, KEY_VERSION, key, &included, &key_envs)
+        {
+            store::write_new_bytes(&dir.join(KEY), &bytes)?;
         }
+        Ok(outcome)
     }
 }
 

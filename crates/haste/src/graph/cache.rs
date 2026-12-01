@@ -42,8 +42,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn cargo_home() -> Result<PathBuf> {
-    let home = env_path("CARGO_HOME").or_else(|| env_path("HOME").map(|home| home.join(".cargo")));
-    home.context("no CARGO_HOME or HOME")
+    let home = env_path("CARGO_HOME").or_else(|| {
+        env_path("HOME")
+            .or_else(|| env_path("USERPROFILE"))
+            .map(|home| home.join(".cargo"))
+    });
+    home.context("no CARGO_HOME, HOME, or USERPROFILE")
 }
 
 fn read_subdirs(entries: std::fs::ReadDir) -> Vec<PathBuf> {
