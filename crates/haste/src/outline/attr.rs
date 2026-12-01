@@ -6,6 +6,102 @@ use super::source::{Source, opens};
 use super::tree::{Env, Truth};
 use crate::graph::cfg;
 
+/// Lint severity declared by `allow`, `expect`, `warn`, `deny`, or `forbid` attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LintLevel {
+    Allow,
+    Warn,
+    Deny,
+    Forbid,
+}
+
+fn attr_lint_level(src: &Source, at: u32) -> Option<LintLevel> {
+    if attr_is_named(src, at, "forbid") {
+        Some(LintLevel::Forbid)
+    } else if attr_is_named(src, at, "deny") {
+        Some(LintLevel::Deny)
+    } else if attr_is_named(src, at, "warn") {
+        Some(LintLevel::Warn)
+    } else if attr_is_named(src, at, "allow") || attr_is_named(src, at, "expect") {
+        Some(LintLevel::Allow)
+    } else {
+        None
+    }
+}
+
+fn attr_mentions_lint(src: &Source, at: u32, lint: &str) -> bool {
+    let end = path_end(src, at, src.len());
+    if src.kind(end) != TokenKind::OpenParen {
+        return false;
+    }
+    let close = src.pair(end);
+    split_commas(src, end + 1, close)
+        .into_iter()
+        .any(|(from, to)| from < to && src.text(from) == lint)
+}
+
+/// Folds active lint attributes in `attrs` for `lint`, preserving `Forbid` against later overrides.
+pub fn lint_level(
+    src: &Source,
+    attrs: &[Attr],
+    env: &Env,
+    lint: &str,
+    mut level: Option<LintLevel>,
+) -> Option<LintLevel> {
+    for attr in attrs {
+        if level == Some(LintLevel::Forbid) {
+            return level;
+        }
+        match attr {
+            Attr::CfgAttr(cfg, inner) if env.eval(cfg) == Truth::Yes => {
+                level = lint_level(src, inner, env, lint, level);
+            }
+            &Attr::Other(at) => {
+                if let Some(next) = attr_lint_level(src, at)
+                    && attr_mentions_lint(src, at, lint)
+                {
+                    level = Some(next);
+                }
+            }
+            _ => {}
+        }
+    }
+    level
+}
+
+/// Whether `lint` is denied or forbidden on `(file, item)` in `tree`.
+pub fn item_denies_lint(tree: &super::tree::Crate, file: usize, item: usize, lint: &str) -> bool {
+    let Some(root_file) = tree.files.first() else {
+        return false;
+    };
+    let mut level = lint_level(&root_file.source, &root_file.items.inner, &tree.env, lint, None);
+    let Some(cur_file) = tree.files.get(file) else {
+        return matches!(level, Some(LintLevel::Deny | LintLevel::Forbid));
+    };
+    if file != 0 {
+        level = lint_level(&cur_file.source, &cur_file.items.inner, &tree.env, lint, level);
+    }
+    let mut chain = Vec::new();
+    let mut cursor = Some(item);
+    while let Some(idx) = cursor {
+        let Some(entry) = cur_file.items.items.get(idx) else {
+            break;
+        };
+        chain.push(idx);
+        cursor = entry.parent.map(|p| p as usize);
+    }
+    for idx in chain.into_iter().rev() {
+        level = lint_level(
+            &cur_file.source,
+            &cur_file.items.items[idx].attrs,
+            &tree.env,
+            lint,
+            level,
+        );
+    }
+    matches!(level, Some(LintLevel::Deny | LintLevel::Forbid))
+}
+
 /// The top-level comma-separated ranges of tokens in `from..to`, where the generic arguments of a `::<...>` turbofish and a qualified path `<...>` that starts a part nest like a group.
 pub fn split_commas(src: &Source, from: u32, to: u32) -> Vec<(u32, u32)> {
     let mut parts = Vec::new();

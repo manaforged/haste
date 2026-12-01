@@ -30,6 +30,12 @@ impl Checker<'_, '_> {
         let saved_stmt_depth = self.stmt_depth;
         let (is_const, is_unsafe) = (kind == BlockKind::Const, kind == BlockKind::Unsafe);
         if is_unsafe {
+            if self.deny_unsafe {
+                return Err(self.borrow_err(
+                    Some(expr_id),
+                    "usage of an `unsafe` block is denied by `unsafe_code`",
+                ));
+            }
             self.unsafe_depth += 1;
         }
         if is_const {

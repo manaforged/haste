@@ -174,6 +174,7 @@ struct Checker<'c, 'a> {
     closure_depth: u32,
     const_depth: u32,
     unsafe_depth: u32,
+    deny_unsafe: bool,
     loop_depth: u32,
     closure_by_val_caps: Vec<u32>,
     active_closures: Vec<ActiveClosure>,
@@ -293,6 +294,15 @@ pub(super) fn check(
     };
     let (static_type_params, static_names) = checks::compute_static_type_params(cx, item, sig, src);
     let param_lts = calls::compute_param_lifetimes(cx, item, sig, src, typed, (n, &static_names));
+    let deny_unsafe = !cx.outline.is_fixed(item.krate)
+        && cx.outline.crates.get(item.krate as usize).is_some_and(|tree| {
+            crate::outline::attr::item_denies_lint(
+                tree,
+                item.file as usize,
+                item.item as usize,
+                "unsafe_code",
+            )
+        });
     let mut checker = Checker {
         cx,
         item,
@@ -315,6 +325,7 @@ pub(super) fn check(
         closure_depth: 0,
         const_depth: 0,
         unsafe_depth: u32::from(sig.is_unsafe),
+        deny_unsafe,
         loop_depth: 0,
         closure_by_val_caps: Vec::new(),
         active_closures: Vec::new(),
@@ -334,6 +345,9 @@ pub(super) fn check(
         current_expr: None,
         current_pat: None,
     };
+    if deny_unsafe && sig.is_unsafe {
+        return Err(checker.borrow_err(None, "declaration of an `unsafe` function is denied by `unsafe_code`"));
+    }
     checker.record_param_invariant(sig, src);
     for (idx, local) in typed.locals.iter().enumerate() {
         if local.ty != Ty::NONE {

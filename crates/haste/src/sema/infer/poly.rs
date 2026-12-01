@@ -155,9 +155,6 @@ fn build_poly_summary_inner(
     }
     if is_user
         && clean
-        && poly
-            .as_ref()
-            .is_some_and(|p| p.phase != PolyPhase::Fallback)
         && matches!(typed.shape, super::Shape::Body)
         && let Err(err) = super::super::borrow::check(cx, item, (&body, &sig), src, &typed)
     {
