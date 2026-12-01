@@ -60,8 +60,10 @@ pub(super) fn debug_line(
     let mut head = vec![1, 1, 1, LINE_BASE as u8, LINE_RANGE, OPCODE_BASE];
     head.extend(STANDARD_LENGTHS);
     head.push(0);
+    let remaps = path_remaps();
     for (path, _) in &files {
-        head.extend(path.as_os_str().as_encoded_bytes());
+        let mapped = remap_path(path, &remaps);
+        head.extend(mapped.as_bytes());
         head.extend([0, 0, 0, 0]);
     }
     head.push(0);
@@ -84,6 +86,40 @@ fn line_starts(path: &PathBuf) -> Vec<u32> {
                 .map(|(at, _)| at as u32 + 1),
         )
         .collect()
+}
+
+fn path_remaps() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(flags) = crate::process_env_var("RUSTFLAGS") {
+        let mut iter = flags.split_whitespace();
+        while let Some(tok) = iter.next() {
+            let pair = tok
+                .strip_prefix("--remap-path-prefix=")
+                .or_else(|| (tok == "--remap-path-prefix").then(|| iter.next()).flatten());
+            if let Some((from, to)) = pair.and_then(|p| p.rsplit_once('='))
+                && !from.is_empty()
+            {
+                out.push((from.to_owned(), to.to_owned()));
+            }
+        }
+    }
+    if let Some(extra) = crate::process_env_var("HASTE_REMAP_PATH_PREFIX")
+        && let Some((from, to)) = extra.rsplit_once('=')
+        && !from.is_empty()
+    {
+        out.push((from.to_owned(), to.to_owned()));
+    }
+    out
+}
+
+fn remap_path(path: &std::path::Path, remaps: &[(String, String)]) -> String {
+    let text = path.to_string_lossy();
+    for (from, to) in remaps.iter().rev() {
+        if let Some(rest) = text.strip_prefix(from.as_str()) {
+            return format!("{to}{rest}");
+        }
+    }
+    text.into_owned()
 }
 
 fn set_address(out: &mut Vec<u8>, address: u64) {
