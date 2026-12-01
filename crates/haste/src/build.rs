@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rustc_hash::FxHashMap as HashMap;
 
 use crate::cli::{Failures, test_items};
 use crate::graph::{self, Targets};
@@ -14,15 +13,17 @@ use crate::sema::{self, Cache, Edited};
 
 mod batch;
 mod json_diag;
+mod refresh;
 mod report;
 pub(crate) mod substrate;
-mod test_args;
+pub(crate) mod test_args;
 mod watch;
 
 use batch::{Batch, BatchKind};
+use refresh::{refresh_edits, update_stamps};
 use substrate::{cache_with_substrate, save_jit_substrate};
 use test_args::map_tests;
-use watch::{Stamp, Watch, body_edits, edits, paths, pre_stamps, stamps};
+use watch::{Watch, paths, pre_stamps, run_watched, stamps_with_pre, sync_included_stamps};
 
 /// A loaded workspace kept between requests: its compilation, the `case_` functions and the binary's reach once a request needs them, and the binary once a request runs it.
 pub struct Build {
@@ -35,28 +36,49 @@ pub struct Build {
     outline_span: sema::census::Span,
 }
 
+fn default_run_match(
+    workspace: &graph::Workspace,
+    outline: &outline::Outline,
+    krate: usize,
+) -> bool {
+    let pkg = &workspace.packages[workspace.graph.units[outline.roots[krate].unit].package];
+    pkg.manifest.default_run.as_deref() == Some(outline.roots[krate].name.as_str())
+}
+
 /// The `main` of the selected member binary or example (or the first member binary when neither `--bin` nor `--example` is set).
 pub(crate) fn main_item(
     workspace: &graph::Workspace,
     outline: &outline::Outline,
 ) -> Option<ItemRef> {
     let sel = crate::selection();
-    let (role, wanted) = match &sel.example {
+    let (role, wanted) = match sel.example.last() {
         Some(name) => (outline::Role::Example, Some(name.as_str())),
-        None => (outline::Role::Bin, sel.bin.as_deref()),
+        None => (outline::Role::Bin, sel.bin.last().map(String::as_str)),
     };
+    if wanted.is_none()
+        && role == outline::Role::Bin
+        && let Some(krate) = outline.members(workspace).find(|&k| {
+            outline.roots[k].role == role
+                && outline.main(k).is_some()
+                && default_run_match(workspace, outline, k)
+        })
+    {
+        return outline.main(krate);
+    }
     let krate = outline.members(workspace).find(|&krate| {
         outline.roots[krate].role == role
-            && wanted.is_none_or(|name| outline.roots[krate].name == name)
+            && wanted.is_none_or(|name| {
+                crate::cli::target_name_matches(&outline.roots[krate].name, name)
+            })
     })?;
     outline.main(krate)
 }
 
 fn missing_target_error() -> anyhow::Error {
     let sel = crate::selection();
-    if let Some(name) = &sel.example {
+    if let Some(name) = sel.example.last() {
         anyhow::anyhow!("no example target named '{name}'")
-    } else if let Some(name) = &sel.bin {
+    } else if let Some(name) = sel.bin.last() {
         anyhow::anyhow!("no bin target named '{name}'")
     } else {
         anyhow::anyhow!("no member binary has a `main`")
@@ -65,7 +87,7 @@ fn missing_target_error() -> anyhow::Error {
 
 fn require_main(workspace: &graph::Workspace, outline: &outline::Outline) -> Result<ItemRef> {
     let sel = crate::selection();
-    if sel.bin.is_none() && sel.example.is_none() {
+    if sel.bin.is_empty() && sel.example.is_empty() {
         let bins: Vec<usize> = outline
             .members(workspace)
             .filter(|&k| outline.roots[k].role == outline::Role::Bin && outline.main(k).is_some())
@@ -74,11 +96,7 @@ fn require_main(workspace: &graph::Workspace, outline: &outline::Outline) -> Res
             let default_matches: Vec<usize> = bins
                 .iter()
                 .copied()
-                .filter(|&k| {
-                    let pkg =
-                        &workspace.packages[workspace.graph.units[outline.roots[k].unit].package];
-                    pkg.manifest.default_run.as_deref() == Some(outline.roots[k].name.as_str())
-                })
+                .filter(|&k| default_run_match(workspace, outline, k))
                 .collect();
             if default_matches.len() == 1 {
                 return outline
@@ -170,12 +188,7 @@ impl Build {
         let outline_clock = sema::census::Clock::now();
         let pre = pre_stamps(workspace);
         let compilation = crate::macros::load_lazy(workspace, targets)?;
-        let mut stamps = stamps(workspace, &compilation.outline);
-        for watch in &mut stamps {
-            if let Some(&old) = pre.get(&watch.path) {
-                watch.stamp = old;
-            }
-        }
+        let stamps = stamps_with_pre(workspace, &compilation.outline, &pre);
         let outline_span = outline_clock.elapsed();
         Ok(Build {
             compilation,
@@ -184,6 +197,22 @@ impl Build {
             program: None,
             run_checked: false,
             stamps,
+            outline_span,
+        })
+    }
+
+    /// Loads every crate of `workspace` for a one-shot CLI invocation without pre-collecting file watch timestamps.
+    pub(crate) fn load_oneshot(workspace: &graph::Workspace, targets: &Targets) -> Result<Build> {
+        let outline_clock = sema::census::Clock::now();
+        let compilation = crate::macros::load_lazy(workspace, targets)?;
+        let outline_span = outline_clock.elapsed();
+        Ok(Build {
+            compilation,
+            cases: None,
+            binary: None,
+            program: None,
+            run_checked: false,
+            stamps: Vec::new(),
             outline_span,
         })
     }
@@ -203,6 +232,7 @@ impl Build {
         workspace: &graph::Workspace,
         filters: &[String],
     ) -> Result<()> {
+        crate::cli::validate_selected_targets(workspace)?;
         if self.cases.is_none() {
             self.load_members(workspace)?;
             let discovered = test_items(workspace, &self.compilation.outline);
@@ -290,13 +320,23 @@ impl Build {
         workspace: &graph::Workspace,
         drop_finals: bool,
     ) -> Result<()> {
+        crate::cli::validate_selected_targets(workspace)?;
         if self.binary.is_none() {
             let sel = crate::selection();
-            let kind = if main_item(workspace, &self.compilation.outline).is_some() {
+            let lib_only = test_args::lib_only_selection(&sel);
+            let kind = if !lib_only && main_item(workspace, &self.compilation.outline).is_some() {
                 self.load_members(workspace)?;
                 BatchKind::MainCheck
-            } else if sel.bin.is_some() || sel.example.is_some() {
+            } else if !sel.bin.is_empty() || !sel.example.is_empty() {
                 return Err(missing_target_error());
+            } else if lib_only
+                && !self
+                    .compilation
+                    .outline
+                    .members(workspace)
+                    .any(|k| self.compilation.outline.roots[k].role == outline::Role::Lib)
+            {
+                bail!("no library target found");
             } else {
                 self.load_members(workspace)?;
                 BatchKind::LibCheck
@@ -313,12 +353,18 @@ impl Build {
 
     /// Number of reached functions in the compiled binary batch.
     pub(crate) fn reached_count(&self) -> usize {
-        self.binary.as_ref().map_or(0, |bin| bin.reached.list.len())
+        self.binary
+            .as_ref()
+            .map_or(0, |bin| bin.reached.live_count())
     }
 
     /// Local source and included file paths watched by this build.
-    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
-        paths(&self.stamps)
+    pub(crate) fn watch_paths(&self, workspace: &graph::Workspace) -> Vec<PathBuf> {
+        if !self.stamps.is_empty() {
+            paths(&self.stamps)
+        } else {
+            watch::watch_paths(workspace, &self.compilation.outline)
+        }
     }
 
     pub(crate) fn env_reads(&self) -> Vec<(String, Option<String>)> {
@@ -336,20 +382,23 @@ impl Build {
 
     /// Brings the build up to date with the local files: infers and compiles again the functions of files whose bodies changed, reads again a crate whose items changed, and loads from nothing when that fails.
     pub fn refresh(&mut self, workspace: &graph::Workspace, targets: &Targets) -> Result<()> {
-        let Ok((stale, crates)) = edits(workspace, &mut self.stamps, &mut self.compilation.outline)
+        let Ok((stale, crates, paths)) =
+            refresh_edits(workspace, &mut self.stamps, &mut self.compilation.outline)
         else {
             return self.rebuild(workspace, targets);
         };
         let done = match (stale.is_empty(), crates.is_empty()) {
             (true, true) => return Ok(()),
-            (_, false) => self.reload(
-                workspace,
-                crates
+            (_, false) => {
+                let mut edited: Vec<u32> = crates
                     .into_iter()
                     .chain(stale.iter().map(|&(krate, _)| krate))
-                    .collect(),
-            ),
-            (false, true) => self.again(&stale),
+                    .collect();
+                edited.sort_unstable();
+                edited.dedup();
+                self.reload(workspace, edited, &stale, &paths)?
+            }
+            (false, true) => self.again(workspace, &stale),
         };
         if !done {
             return self.rebuild(workspace, targets);
@@ -357,60 +406,86 @@ impl Build {
         Ok(())
     }
 
-    fn again(&mut self, stale: &[(u32, u32)]) -> bool {
+    fn again(&mut self, workspace: &graph::Workspace, stale: &[(u32, u32)]) -> bool {
         self.run_checked = false;
         if let Some(program) = &mut self.program {
             program.forget(&self.compilation.outline, Edited::Files(stale));
         }
         let compilation = &self.compilation;
-        [&mut self.cases, &mut self.binary]
+        let ok = [&mut self.cases, &mut self.binary]
             .into_iter()
             .flatten()
-            .all(|batch| batch.again(compilation, stale))
+            .all(|batch| batch.again(workspace, compilation, stale));
+        if ok && !self.stamps.is_empty() {
+            sync_included_stamps(workspace, &mut self.stamps, &self.compilation.outline);
+        }
+        ok
     }
 
-    fn reload(&mut self, workspace: &graph::Workspace, edited: Vec<u32>) -> bool {
+    fn reload(
+        &mut self,
+        workspace: &graph::Workspace,
+        edited: Vec<u32>,
+        stale_bodies: &[(u32, u32)],
+        changed_paths: &[PathBuf],
+    ) -> Result<bool> {
         self.run_checked = false;
-        let mut crates: Vec<u32> = Vec::new();
-        for krate in edited {
-            if crates.contains(&krate) {
-                continue;
-            }
-            let Ok(reloaded) = self.compilation.outline.reload(krate as usize) else {
-                return false;
-            };
-            crates.extend(reloaded.into_iter().map(|at| at as u32));
-        }
-        crates.sort_unstable();
-        crates.dedup();
-        crates
-            .iter()
-            .for_each(|&krate| self.compilation.names.reset(krate as usize));
-        if crate::macros::resolve(&mut self.compilation).is_err() {
-            return false;
+        let pre = refresh::snapshot_edited(
+            &self.compilation.outline,
+            &mut self.compilation.names,
+            &edited,
+        );
+        let Ok(reloaded) = self
+            .compilation
+            .outline
+            .reload_edited(&edited, changed_paths)
+        else {
+            return Ok(false);
+        };
+        let Ok(Some((crates, dependents, scoped))) = refresh::resolve_with_dependents(
+            &mut self.compilation,
+            pre,
+            reloaded,
+            stale_bodies,
+            changed_paths,
+        ) else {
+            return Ok(false);
+        };
+        let errors = self.compilation.outline.local_errors(workspace);
+        if !errors.is_empty() {
+            update_stamps(
+                workspace,
+                &mut self.stamps,
+                &self.compilation.outline,
+                &crates,
+            );
+            self.cases = None;
+            self.binary = None;
+            self.program = None;
+            bail!("{}", errors.join("\n"));
         }
         if let Some(program) = self.program.take() {
-            let store = program.into_store(&self.compilation.outline, Edited::Crates(&crates));
+            let store = program.into_store(&self.compilation.outline, Edited::Crates(&dependents));
             let main = main_item(workspace, &self.compilation.outline);
             self.program =
                 main.and_then(|main| Program::new(&mut self.compilation, store, main).ok());
         }
-        let seen: HashMap<PathBuf, Stamp> = self
-            .stamps
-            .iter()
-            .map(|watch| (watch.path.clone(), watch.stamp))
-            .collect();
-        self.stamps = stamps(workspace, &self.compilation.outline);
-        for watch in &mut self.stamps {
-            if let Some(&stamp) = seen.get(&watch.path) {
-                watch.stamp = stamp;
-            }
-        }
+        update_stamps(
+            workspace,
+            &mut self.stamps,
+            &self.compilation.outline,
+            &crates,
+        );
+        let batch_crates = if scoped.is_some() {
+            &crates
+        } else {
+            &dependents
+        };
         let compilation = &self.compilation;
-        [&mut self.cases, &mut self.binary]
+        Ok([&mut self.cases, &mut self.binary]
             .into_iter()
             .flatten()
-            .all(|batch| batch.reload(workspace, compilation, &crates))
+            .all(|batch| batch.reload(workspace, compilation, batch_crates, scoped.as_ref())))
     }
 
     fn rebuild(&mut self, workspace: &graph::Workspace, targets: &Targets) -> Result<()> {
@@ -432,6 +507,7 @@ impl Build {
         path: &std::path::Path,
         drop_finals: bool,
     ) -> Result<i32> {
+        crate::cli::validate_selected_targets(workspace)?;
         let started = Instant::now();
         if self
             .binary
@@ -551,6 +627,7 @@ impl Build {
 
     /// Runs the binary's `main` with `args` as argv in a forked child, compiling each function on its first call and keeping that code for the next run.
     pub fn run(&mut self, workspace: &graph::Workspace, args: &[String]) -> Result<i32> {
+        crate::cli::validate_selected_targets(workspace)?;
         let main = require_main(workspace, &self.compilation.outline)?;
         let target = Some(main.krate as usize);
         if self.program.is_some() {
@@ -659,51 +736,6 @@ fn run_loaded(
         }
     };
     std::mem::forget(compilation);
-    status
-}
-
-fn run_watched(
-    workspace: &graph::Workspace,
-    compilation: &mut Compilation,
-    cache: Cache,
-    main: ItemRef,
-    args: &[String],
-) -> Result<i32> {
-    let mut watched = stamps(workspace, &compilation.outline);
-    let files = paths(&watched);
-    let mut reread = |compilation: &mut Compilation| {
-        let stale = body_edits(workspace, &mut watched, &mut compilation.outline)
-            .map_err(crate::image::ReloadError::Restart)?;
-        if stale.is_empty() {
-            return Ok(stale);
-        }
-        let syntax_errors = compilation.outline.local_errors(workspace);
-        if !syntax_errors.is_empty() {
-            eprintln!("{}", syntax_errors.join("\n"));
-            return Err(crate::image::ReloadError::Compile(
-                "syntax error in edited file".to_owned(),
-            ));
-        }
-        let (_, errors) = batch::check_member_items(
-            workspace,
-            compilation,
-            Cache::default(),
-            Some(main.krate as usize),
-        )
-        .map_err(|e| crate::image::ReloadError::Compile(format!("{e:#}")))?;
-        if !errors.is_empty() {
-            for err in &errors {
-                eprintln!("{err}");
-            }
-            return Err(crate::image::ReloadError::Compile(
-                "compile error in edited file".to_owned(),
-            ));
-        }
-        Ok(stale)
-    };
-    let mut program = Program::new(compilation, cache, main)?;
-    let status = program.run_watched(compilation, args, (files, &mut reread));
-    std::mem::forget(program);
     status
 }
 
