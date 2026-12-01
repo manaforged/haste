@@ -232,6 +232,7 @@ fn run_pass(
 struct PassState {
     fold_clean: bool,
     merge_clean: bool,
+    fill_clean: bool,
     loops_rev: Option<u32>,
     has_loops: bool,
 }
@@ -241,6 +242,7 @@ impl PassState {
         Self {
             fold_clean: false,
             merge_clean: false,
+            fill_clean: false,
             loops_rev: None,
             has_loops: false,
         }
@@ -258,6 +260,7 @@ impl PassState {
         if !changed.is_empty() {
             self.fold_clean = false;
             self.merge_clean = false;
+            self.fill_clean = false;
         }
     }
 }
@@ -272,26 +275,24 @@ pub(crate) fn has_live_op(func: &Function, mut pred: impl FnMut(&Op) -> bool) ->
     })
 }
 
-fn has_small_cycle(func: &Function, entry: Block) -> bool {
+fn has_cycle(func: &Function, entry: Block) -> bool {
     let n = func.blocks.len();
     if entry.index() >= n {
         return false;
     }
-    let mut state = [0_u8; 64];
-    let mut stack = [0_u8; 64];
-    let mut cursor = [0_usize; 64];
+    let mut state = vec![0_u8; n];
+    let mut stack = Vec::with_capacity(n.min(64));
     state[entry.index()] = 1;
-    stack[0] = entry.index() as u8;
-    let mut sp = 1_usize;
-    while sp > 0 {
-        let b = stack[sp - 1] as usize;
-        let idx = cursor[sp - 1];
-        let Some(target) = func.successors(Block(b as u32)).nth(idx) else {
-            state[b] = 2;
-            sp -= 1;
+    stack.push((entry.index(), 0_usize));
+    while let Some((b, idx)) = stack.last_mut() {
+        let cur = *b;
+        let succ_idx = *idx;
+        let Some(target) = func.successors(Block(cur as u32)).nth(succ_idx) else {
+            state[cur] = 2;
+            stack.pop();
             continue;
         };
-        cursor[sp - 1] = idx + 1;
+        *idx = succ_idx + 1;
         let t = target.index();
         if t < n {
             if state[t] == 1 {
@@ -299,9 +300,7 @@ fn has_small_cycle(func: &Function, entry: Block) -> bool {
             }
             if state[t] == 0 {
                 state[t] = 1;
-                stack[sp] = t as u8;
-                cursor[sp] = 0;
-                sp += 1;
+                stack.push((t, 0));
             }
         }
     }
@@ -315,7 +314,7 @@ fn detect_loops(func: &Function) -> bool {
     if func.blocks.len() <= 1 {
         return func.successors(entry).any(|t| t == entry);
     }
-    if func.blocks.len() <= 64 && !has_small_cycle(func, entry) {
+    if !has_cycle(func, entry) {
         return false;
     }
     !func.cfg().loops().list.is_empty()
@@ -359,7 +358,11 @@ fn run_step(func: &mut Function, plan: &Plan, state: &mut PassState, pass: Pass)
 fn run_fixpoint(func: &mut Function, plan: &Plan, state: &mut PassState) {
     let mut dirty = [Domain::NONE; Pass::ALL.len()];
     for rule in plan.rules {
-        dirty[rule.pass as usize] = rule.reads;
+        dirty[rule.pass as usize] = if rule.pass == Pass::Fill && state.fill_clean {
+            Domain::NONE
+        } else {
+            rule.reads
+        };
     }
     let mut remaining = plan.budget;
     while remaining > 0 {
@@ -461,8 +464,7 @@ pub(crate) fn sink_compares(func: &mut Function) -> bool {
                     if gap > 0
                         && matches!(func.insts[block.insts[at + 1 + gap].index()].op, Op::Brif(c, ..) | Op::Select(c, ..) if c == cond) =>
                 {
-                    let inst = block.insts.remove(at);
-                    block.insts.insert(at + gap, inst);
+                    block.insts[at..=at + gap].rotate_left(1);
                     moved = true;
                 }
                 _ => at += 1,
@@ -658,6 +660,7 @@ pub(crate) fn run(func: &mut Function, moves: promote::Moves, target: &crate::Ta
     let merge_init = run_step(func, &plan, &mut state, INIT[2]);
     state.fold_clean = fold_init.is_empty() && merge_init.is_empty();
     state.merge_clean = merge_init.is_empty();
+    state.fill_clean = state.fold_clean;
     if moves != promote::Moves::Guided
         && (plan.effort == Effort::Full || func.elide_drops)
         && func.elide_dead_unwind_drops_post_init(false)
@@ -672,6 +675,7 @@ pub(crate) fn run(func: &mut Function, moves: promote::Moves, target: &crate::Ta
         verify_stage(func, target, "loads_elide_early");
         state.fold_clean = false;
         state.merge_clean = false;
+        state.fill_clean = false;
     }
     run_fixpoint(func, &plan, &mut state);
     run_late_lowering(func, &plan, &mut state);
