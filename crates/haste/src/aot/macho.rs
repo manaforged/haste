@@ -104,7 +104,8 @@ fn write_meta(out: &mut Buf, m: &MachMeta<'_>) -> usize {
     out.words(&[LC_UUID, 24]);
     let uuid_off = out.pos();
     out.bytes(&[0; 16]);
-    out.words(&[0x32, 24, 1, 0x000E_0000, 0x000E_0000, 0, 0x8000_0028, 24]);
+    let minos = macos_minos();
+    out.words(&[0x32, 24, 1, minos, minos, 0, 0x8000_0028, 24]);
     out.u64s(&[m.tramp_off as u64, 0]);
     out.words(&[
         LC_FUNCTION_STARTS,
@@ -772,4 +773,21 @@ pub(super) fn emit(exe: &Executable, (lang_start, user_main): (u32, u32)) -> Res
     let sig = build_ad_hoc_signature(&out.0, text_seg_size);
     out.bytes(&sig);
     Ok(out.0)
+}
+
+fn macos_minos() -> u32 {
+    const DEFAULT_MINOS: u32 = 0x000E_0000;
+    let Some(raw) = crate::process_env_var("MACOSX_DEPLOYMENT_TARGET") else {
+        return DEFAULT_MINOS;
+    };
+    let mut parts = raw.trim().split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return DEFAULT_MINOS;
+    };
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    if major > 0xFFFF || minor > 0xFF || patch > 0xFF {
+        return DEFAULT_MINOS;
+    }
+    (major << 16) | (minor << 8) | patch
 }
