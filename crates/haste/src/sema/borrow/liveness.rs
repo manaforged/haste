@@ -190,9 +190,7 @@ impl Checker<'_, '_> {
             | Expr::Become(e) => self.collect_live_expr_with(e, live, targets),
             Expr::Assign(lhs, rhs) => {
                 if let Some(local) = self.expr_plain_local(lhs) {
-                    if !self.drop_locals.contains(&local) {
-                        live.remove(&local);
-                    }
+                    let _ = if self.drop_locals.contains(&local) { live.insert(local) } else { live.remove(&local) };
                     self.collect_live_expr_with(rhs, live, targets);
                 } else {
                     self.collect_live_expr_with(rhs, live, targets);

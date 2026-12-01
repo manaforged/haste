@@ -370,7 +370,11 @@ impl Checker<'_, '_> {
     ) -> Result<()> {
         if !sources.is_empty() {
             self.check_assign_escape(p, sources, state)?;
-            if !p.through_ref {
+        }
+        if !p.through_ref {
+            self.outer_temp_only_locals.remove(&p.local);
+            self.peelable_ref_field_locals.remove(&p.local);
+            if !sources.is_empty() {
                 self.push_sources_for_local(p.local, sources, self.current_expr, state);
             }
         }
@@ -445,12 +449,9 @@ impl Checker<'_, '_> {
             return self.check_expr(b, state, deref_base, outer_live, true, depth);
         };
         let args_vec = self.cx.types.substs(args).to_vec();
-        let Ok(field_tys) = super::super::infer::detached(self.cx, self.item, |infer| {
-            infer.adt_fields(adt_item, &args_vec)
-        }) else {
-            return self.check_expr(b, state, deref_base, outer_live, true, depth);
-        };
-        let pending_fields: Vec<(FieldKey, Ty)> = {
+        let field_tys =
+            super::super::infer::poly_field_types(self.cx, self.item, adt_item, &args_vec).ok();
+        let pending_fields: Vec<(FieldKey, Option<Ty>)> = {
             let Ok(def) = self.cx.adt_def(adt_item) else {
                 return self.check_expr(b, state, deref_base, outer_live, true, depth);
             };
@@ -479,10 +480,10 @@ impl Checker<'_, '_> {
                         return None;
                     }
                     let fty = field_tys
-                        .get(variant)
+                        .as_ref()
+                        .and_then(|all| all.get(variant))
                         .and_then(|fs| fs.get(idx))
-                        .copied()
-                        .unwrap_or(Ty::NONE);
+                        .copied();
                     Some((key, fty))
                 })
                 .collect()
@@ -494,7 +495,7 @@ impl Checker<'_, '_> {
         for (key, fty) in pending_fields {
             let mut steps = p.steps.clone();
             push_step(&mut steps, PlaceStep::Field(key));
-            if self.ty_is_copy(fty) {
+            if fty.is_some_and(|ty| self.ty_is_copy(ty)) {
                 self.check_can_read(p.local, &steps, state)?;
             } else {
                 if !drop_checked {
@@ -723,6 +724,54 @@ impl Checker<'_, '_> {
             }
             _ => ty,
         }
+    }
+
+    pub(super) fn assign_reborrow_or_place_ctx(&mut self, lhs: ExprId, rhs: ExprId) -> bool {
+        if matches!(*self.body.expr(lhs), Expr::Underscore) && self.root_place(rhs).is_some() {
+            return true;
+        }
+        self.is_mut_ref_ty(self.expr_ty(lhs)) && self.is_mut_ref_ty(self.expr_ty(rhs))
+    }
+
+    pub(super) fn check_tuple_or_array_list(
+        &mut self,
+        list: List,
+        state: &mut State,
+        outer_live: &HashSet<u32>,
+        depth: u32,
+    ) -> Result<()> {
+        let ids: Vec<u32> = self.body.list(list).to_vec();
+        let tys = self
+            .current_expr
+            .and_then(|e| match *self.cx.types.kind(self.expr_ty(e)) {
+                Kind::Tuple(elems) => Some(self.cx.types.substs(elems).to_vec()),
+                Kind::Array(elem, _) => Some(vec![elem; ids.len()]),
+                _ => None,
+            });
+        if let Some(mut arg_tys) = tys {
+            let mut param_refs = Vec::with_capacity(arg_tys.len());
+            for (&id, ty) in ids.iter().zip(arg_tys.iter_mut()) {
+                let e = ExprId(id);
+                let pr = (self.typed.coercions.contains_key(&e) || self.place_behind_ref(e, false))
+                    .then(|| self.ptr_or_ref_mut(*ty))
+                    .flatten();
+                if pr.is_none() {
+                    *ty = Ty::NONE;
+                }
+                param_refs.push(pr);
+            }
+            if param_refs.iter().any(Option::is_some) {
+                return self.check_arg_list_expected_tys(
+                    &ids,
+                    &param_refs,
+                    &arg_tys,
+                    state,
+                    outer_live,
+                    depth,
+                );
+            }
+        }
+        self.check_arg_list_with_refs(&ids, None, None, state, outer_live, depth)
     }
 }
 

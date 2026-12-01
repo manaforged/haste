@@ -26,6 +26,7 @@ pub(in super::super) struct VarianceMeta {
     pub(in super::super) local_static_inv: Vec<bool>,
     pub(in super::super) local_static_ann: Vec<bool>,
     pub(in super::super) local_inv_lts: HashMap<u32, Vec<String>>,
+    pub(in super::super) local_ann_ast_ty: HashMap<u32, TyId>,
     pub(in super::super) local_contra_lts: HashMap<u32, ContraLifetimes>,
     pub(in super::super) param_inv_lts: Vec<InvariantLifetimes>,
     pub(in super::super) param_inner_inv_lts: Vec<InvariantLifetimes>,
@@ -42,6 +43,7 @@ impl VarianceMeta {
             local_static_inv: vec![false; n],
             local_static_ann: vec![false; n],
             local_inv_lts: HashMap::default(),
+            local_ann_ast_ty: HashMap::default(),
             local_contra_lts: HashMap::default(),
             param_inv_lts: vec![InvariantLifetimes::default(); n],
             param_inner_inv_lts: vec![InvariantLifetimes::default(); n],
@@ -190,6 +192,7 @@ impl Checker<'_, '_> {
         let Some(&local) = bound.iter().next() else {
             return Ok(());
         };
+        self.variance.local_ann_ast_ty.insert(local, ty_id);
         let Ok(sig) = self.cx.signature(self.item) else {
             return Ok(());
         };
@@ -324,16 +327,26 @@ impl Checker<'_, '_> {
             }
             return Ok(());
         }
-        if matches!(*self.body.ty(ann_ty), AstTy::Ptr { .. }) && inv.is_empty() {
+        let is_ptr = matches!(*self.body.ty(ann_ty), AstTy::Ptr { .. });
+        if is_ptr && inv.is_empty() {
             return Ok(());
         }
         let req_static = full_static || inv.is_only_static();
         if !req_static && inv.named.is_empty() {
             return Ok(());
         }
-        let sources = self.expr_borrow_sources_let(init, state);
+        let source_expr = if is_ptr {
+            match *self.body.expr(self.unwrap_parens(init)) {
+                Expr::Ref { expr: inner, .. } => inner,
+                _ => init,
+            }
+        } else {
+            init
+        };
+        let source_unwrapped = self.unwrap_parens(source_expr);
+        let sources = self.expr_borrow_sources_let(source_expr, state);
         self.check_sources_fit_invariant_lts(Some(init), &sources, req_static, &inv.named)?;
-        if let Some(src_local) = self.expr_plain_local(unwrapped) {
+        if let Some(src_local) = self.expr_plain_local(source_unwrapped) {
             let peel = self.is_ref_ty(self.local_ty(src_local));
             self.check_local_place_invariant_fit(
                 Some(init),
@@ -343,7 +356,7 @@ impl Checker<'_, '_> {
                 &inv.named,
             )?;
         } else {
-            let src_var = self.expr_variance_lts(init);
+            let src_var = self.expr_variance_lts(source_expr);
             if !src_var.inv.is_empty() {
                 self.check_inv_against_req(Some(init), 0, &src_var.inv, req_static, &inv.named)?;
             }
@@ -636,7 +649,17 @@ impl Checker<'_, '_> {
         }
         let (req_static, req_named) =
             self.target_invariant_req(target_local, peel_target_ref, has_field_step);
-        self.check_sources_fit_invariant_lts(site, sources, req_static, &req_named)
+        let target_ty = self.local_ty(target_local);
+        self.check_sources_fit_invariant_lts_with_target(
+            site,
+            sources,
+            req_static,
+            &req_named,
+            Some(super::super::calls::bounds::ShareTarget::Local(
+                target_local,
+                target_ty,
+            )),
+        )
     }
 
     pub(in super::super) fn check_sources_fit_invariant_lts(
@@ -645,6 +668,17 @@ impl Checker<'_, '_> {
         sources: &[BorrowSource],
         req_static: bool,
         req_named: &[String],
+    ) -> Result<()> {
+        self.check_sources_fit_invariant_lts_with_target(site, sources, req_static, req_named, None)
+    }
+
+    fn check_sources_fit_invariant_lts_with_target(
+        &mut self,
+        site: Option<ExprId>,
+        sources: &[BorrowSource],
+        req_static: bool,
+        req_named: &[String],
+        dest: Option<super::super::calls::bounds::ShareTarget>,
     ) -> Result<()> {
         if (!req_static && req_named.is_empty()) || sources.is_empty() {
             return Ok(());
@@ -670,10 +704,17 @@ impl Checker<'_, '_> {
             if !self.from_caller(s.target, s.through_ref) && !static_reborrow {
                 return Err(self.does_not_live_long_enough(site, s.target));
             }
-            let peel = s.steps.iter().any(|st| matches!(st, PlaceStep::Deref))
+            let peel = (s.origin_only || s.steps.iter().any(|st| matches!(st, PlaceStep::Deref)))
                 && matches!(
                     target_kind,
-                    Kind::Ref(_, pointee) if self.ty_holds_non_dyn_borrow(pointee)
+                    Kind::Ref(_, pointee)
+                        if self.ty_holds_non_dyn_borrow(pointee)
+                            || (self.is_param_local(s.target)
+                                && !self
+                                    .param_lts
+                                    .inner_named_lts
+                                    .get(s.target as usize)
+                                    .is_none_or(Vec::is_empty))
                 );
             if req_static
                 && self.is_non_static_param(s.target)
@@ -698,7 +739,7 @@ impl Checker<'_, '_> {
                     self.check_local_place_invariant_fit(
                         site, s.target, peel, req_static, req_named,
                     )?;
-                } else if !self.param_satisfies_lt_mode(s.target, &req_refs, peel, false) {
+                } else if !self.param_satisfies_lt_mode(s.target, &req_refs, peel, false, dest) {
                     return Err(self.does_not_live_long_enough(site, s.target));
                 }
             }

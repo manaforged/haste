@@ -7,6 +7,8 @@ mod flow;
 mod liveness;
 mod places;
 mod propagate;
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -186,6 +188,8 @@ struct Checker<'c, 'a> {
     drop_cache: HashMap<Ty, bool>,
     drop_locals: HashSet<u32>,
     variance: checks::VarianceMeta,
+    outer_temp_only_locals: HashSet<u32>,
+    peelable_ref_field_locals: HashSet<u32>,
     current_expr: Option<ExprId>,
     current_pat: Option<PatId>,
 }
@@ -325,6 +329,8 @@ pub(super) fn check(
         drop_cache: HashMap::default(),
         drop_locals: HashSet::default(),
         variance: checks::VarianceMeta::new(n),
+        outer_temp_only_locals: HashSet::default(),
+        peelable_ref_field_locals: HashSet::default(),
         current_expr: None,
         current_pat: None,
     };
@@ -348,8 +354,7 @@ pub(super) fn check(
     let mut state = State::new(init);
     checker.bind_fn_params(sig, &mut state)?;
     let empty_live = HashSet::default();
-    let root_place_ctx = checker.is_mut_ref_ty(checker.expr_ty(root))
-        && typed.ret.is_some_and(|r| checker.is_mut_ref_ty(r));
+    let root_place_ctx = checker.return_allows_reborrow(root);
     checker.check_expr(root, &mut state, root_place_ctx, &empty_live, true, 0)?;
     if (checker.returns_borrow || checker.returns_invariant) && !state.diverged {
         checker.check_return_escape(root, &state)?;
@@ -620,6 +625,27 @@ impl Checker<'_, '_> {
         }
     }
 
+    pub(super) fn is_mem_take(&mut self, mut expr: ExprId) -> bool {
+        loop {
+            match *self.body.expr(expr) {
+                Expr::Paren(inner) => expr = inner,
+                Expr::Block {
+                    stmts,
+                    tail: Some(tail),
+                    label: None,
+                    kind,
+                } if kind.is_plain_scope() && self.body.list(stmts).is_empty() => expr = tail,
+                Expr::Call(callee, _) => {
+                    return self.call_sig_fn_item(expr, callee).is_some_and(|item| {
+                        self.item_in_std_mod(item, "mem")
+                            && matches!(self.cx.name(item), "take" | "replace")
+                    });
+                }
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn check_static_mut(&self, expr: ExprId, extra_deref: bool) -> Result<()> {
         if let Some((item, mut mr, bs)) = self.static_root(expr) {
             if extra_deref && self.is_mut_ref_ty(self.expr_ty(expr)) && !bs {
@@ -654,6 +680,58 @@ impl Checker<'_, '_> {
             }
         }
         self.check_drop_order(block_depth, state)
+    }
+
+    pub(super) fn strip_loop_locals(&mut self, state: &mut State, loop_locals: &HashSet<u32>) {
+        checks::retain_non_loop_state(state, loop_locals);
+        for f in &mut self.breaks {
+            for s in &mut f.states {
+                checks::retain_non_loop_state(s, loop_locals);
+            }
+            for s in &mut f.continues {
+                checks::retain_non_loop_state(s, loop_locals);
+            }
+        }
+    }
+
+    pub(super) fn finish_loop_iter(
+        &mut self,
+        iter_state: &State,
+        drop_temps: Vec<u32>,
+        exit_cond_states: &mut Vec<State>,
+        loop_locals: &HashSet<u32>,
+        outer_live: &HashSet<u32>,
+        loop_depth: u32,
+    ) -> Result<Option<State>> {
+        let continues = self
+            .breaks
+            .last_mut()
+            .map(|f| std::mem::take(&mut f.continues))
+            .unwrap_or_default();
+        let fallthrough = (!iter_state.diverged).then(|| iter_state.clone());
+        let mut merged_next = checks::merge_break_states(fallthrough, continues);
+        for id in drop_temps {
+            if let Some(ref mut next) = merged_next {
+                self.release_temp_holder(next, id);
+            } else {
+                self.release_temp_in_breaks(id);
+            }
+            Checker::release_temp_states(exit_cond_states, id);
+        }
+        let Some(mut next_state) = merged_next else {
+            return Ok(None);
+        };
+        self.check_drop_order(loop_depth, &next_state)?;
+        checks::retain_non_loop_state(&mut next_state, loop_locals);
+        self.check_block_escape(loop_depth, &next_state, outer_live)?;
+        for loan in &mut next_state.loans {
+            for step in &mut loan.steps {
+                if matches!(step, PlaceStep::Opaque(Some(_))) {
+                    *step = PlaceStep::Opaque(None);
+                }
+            }
+        }
+        Ok(Some(next_state))
     }
 }
 

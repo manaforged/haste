@@ -1,9 +1,9 @@
-use crate::body::{Args, Body, Expr, ExprId, GenericArg, Ty as AstTy, TyId};
+use crate::body::{Args, Body, Expr, ExprId, GenericArg, List, Ty as AstTy, TyId};
 use crate::lower::is_freeze_ty;
-use crate::names::plain;
+use crate::names::{ItemRef, plain};
 use crate::outline::source::Source;
 use crate::sema::infer::Res;
-use crate::sema::ty::{Kind, Ty};
+use crate::sema::ty::{Kind, Mut, Ty};
 
 use super::super::{Checker, State};
 use super::sig::SigCall;
@@ -247,6 +247,227 @@ impl<'a> Checker<'_, 'a> {
             inner_ref: None,
         }
     }
+
+    pub(in super::super) fn for_iter_item_sources(
+        &mut self,
+        iter: ExprId,
+        iter_sources: &[BorrowSource],
+        state: &State,
+    ) -> (Vec<BorrowSource>, Option<TupleSources>) {
+        let mut item_sources = if self.for_iter_item_is_static(iter) {
+            Vec::new()
+        } else {
+            let srcs: Vec<BorrowSource> = iter_sources
+                .iter()
+                .filter(|s| !s.env_only)
+                .cloned()
+                .collect();
+            if self.is_iter_copied_call(iter) {
+                let iter_ty = self.expr_ty(iter);
+                self.unwrap_outer_container_loans_with_res(srcs, state, true, iter_ty)
+            } else {
+                srcs
+            }
+        };
+        if item_sources.is_empty()
+            && !self.for_iter_item_is_static(iter)
+            && let Some(local) = self.expr_plain_local(self.unwrap_parens(iter))
+            && self.is_non_static_param(local)
+            && self.ty_has_non_static_param(self.local_ty(local))
+        {
+            item_sources.push(BorrowSource {
+                target: local,
+                steps: Vec::new(),
+                mutable: false,
+                through_ref: true,
+                env_only: false,
+                origin_only: true,
+            });
+        }
+        let item_tuple = self.iter_tuple_sources(iter, state);
+        (item_sources, item_tuple)
+    }
+
+    fn is_iter_copied_call(&mut self, expr: ExprId) -> bool {
+        let cur = self.unwrap_parens(expr);
+        let Expr::Method { params, .. } = *self.body.expr(cur) else {
+            return false;
+        };
+        if !self.body.list(params).is_empty() {
+            return false;
+        }
+        let Some(Res::Fn(fn_item, _)) = self.typed.res.get(&cur).copied() else {
+            return false;
+        };
+        self.is_iter_mod(fn_item) && matches!(self.cx.name(fn_item), "copied" | "cloned")
+    }
+
+    fn unwrap_tuple_sources_containers(&mut self, ts: TupleSources, state: &State) -> TupleSources {
+        match ts {
+            TupleSources::Leaf { sources, inner_ref } => TupleSources::Leaf {
+                sources: self.unwrap_outer_container_loans(sources, state, true),
+                inner_ref,
+            },
+            TupleSources::Tuple(elems) => TupleSources::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| self.unwrap_tuple_sources_containers(e, state))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn leaf_iter_sources(&mut self, expr: ExprId, state: &State) -> TupleSources {
+        let sources = if self.for_iter_item_is_static(expr) {
+            Vec::new()
+        } else {
+            self.expr_borrow_sources(expr, state)
+                .into_iter()
+                .filter(|s| !s.env_only)
+                .collect()
+        };
+        TupleSources::Leaf {
+            sources,
+            inner_ref: None,
+        }
+    }
+
+    fn is_parametric_zip_iter(
+        &mut self,
+        call_expr: ExprId,
+        fn_item: crate::names::ItemRef,
+        receiver: ExprId,
+        arg: ExprId,
+    ) -> bool {
+        let Ok(sig) = self.cx.signature(fn_item) else {
+            return false;
+        };
+        if !matches!(sig.receiver, Some((crate::body::sig::SelfKind::Value, _)))
+            || sig.params.len() != 1
+            || sig
+                .generics
+                .iter()
+                .any(|g| g.kind == crate::body::sig::GenericKind::Lifetime)
+        {
+            return false;
+        }
+        let fn_src = self.cx.item(fn_item).0;
+        let crate::body::Ty::Path(p) = *sig.body.ty(sig.params[0].1) else {
+            return false;
+        };
+        let path = sig.body.path(p);
+        let segs = sig.body.list(path.segments);
+        if path.qself.is_some() || segs.len() != 1 {
+            return false;
+        }
+        let param_name = fn_src.text(sig.body.segments[segs[0] as usize].name);
+        if !sig.generics.iter().any(|g| {
+            g.kind == crate::body::sig::GenericKind::Type && fn_src.text(g.name) == param_name
+        }) {
+            return false;
+        }
+        let Some(iter_trait) = self
+            .cx
+            .lang_item("next")
+            .and_then(|next| self.cx.owner_trait(next))
+        else {
+            return false;
+        };
+        let Some(into_iter_trait) = self
+            .cx
+            .lang_item("into_iter")
+            .and_then(|m| self.cx.owner_trait(m))
+        else {
+            return false;
+        };
+        let (ret_ty, recv_ty, arg_ty) = (
+            self.expr_ty(call_expr),
+            self.expr_ty(receiver),
+            self.expr_ty(arg),
+        );
+        if ret_ty == Ty::NONE || recv_ty == Ty::NONE || arg_ty == Ty::NONE {
+            return false;
+        }
+        crate::sema::infer::detached(self.cx, self.item, |infer| {
+            let ret_item = infer.project(iter_trait, ret_ty, Vec::new(), "Item")?;
+            let recv_item = infer.project(into_iter_trait, recv_ty, Vec::new(), "Item")?;
+            let arg_item = infer.project(into_iter_trait, arg_ty, Vec::new(), "Item")?;
+            let Kind::Tuple(elems) = *infer.cx.types.kind(ret_item) else {
+                return Ok(false);
+            };
+            let elems = infer.cx.types.substs(elems);
+            Ok(elems.len() == 2
+                && elems[0] == recv_item
+                && elems[1] == arg_item
+                && recv_item != arg_item)
+        })
+        .unwrap_or(false)
+    }
+
+    fn iter_tuple_sources(&mut self, expr: ExprId, state: &State) -> Option<TupleSources> {
+        let cur = self.unwrap_parens(expr);
+        let Expr::Method {
+            receiver, params, ..
+        } = *self.body.expr(cur)
+        else {
+            return None;
+        };
+        let Some(Res::Fn(fn_item, _)) = self.typed.res.get(&cur).copied() else {
+            return None;
+        };
+        let name = self.cx.name(fn_item);
+        let in_iter = self.is_iter_mod(fn_item);
+        let param_ids: Vec<u32> = self.body.list(params).to_vec();
+        if in_iter && name == "enumerate" && param_ids.is_empty() {
+            let inner = self
+                .iter_tuple_sources(receiver, state)
+                .unwrap_or_else(|| self.leaf_iter_sources(receiver, state));
+            return Some(TupleSources::Tuple(vec![
+                TupleSources::Leaf {
+                    sources: Vec::new(),
+                    inner_ref: None,
+                },
+                inner,
+            ]));
+        }
+        if param_ids.len() == 1
+            && ((in_iter && name == "zip")
+                || self.is_parametric_zip_iter(cur, fn_item, receiver, ExprId(param_ids[0])))
+        {
+            let left = self
+                .iter_tuple_sources(receiver, state)
+                .unwrap_or_else(|| self.leaf_iter_sources(receiver, state));
+            let arg = ExprId(param_ids[0]);
+            let right = self
+                .iter_tuple_sources(arg, state)
+                .unwrap_or_else(|| self.leaf_iter_sources(arg, state));
+            return Some(TupleSources::Tuple(vec![left, right]));
+        }
+        if in_iter && matches!(name, "copied" | "cloned") && param_ids.is_empty() {
+            let inner = self
+                .iter_tuple_sources(receiver, state)
+                .unwrap_or_else(|| self.leaf_iter_sources(receiver, state));
+            return Some(self.unwrap_tuple_sources_containers(inner, state));
+        }
+        if in_iter
+            && matches!(
+                name,
+                "skip"
+                    | "take"
+                    | "step_by"
+                    | "rev"
+                    | "peekable"
+                    | "fuse"
+                    | "filter"
+                    | "inspect"
+                    | "take_while"
+                    | "skip_while"
+            )
+        {
+            return self.iter_tuple_sources(receiver, state);
+        }
+        None
+    }
 }
 
 fn unwrap_ast_parens(body: &Body, mut ty: TyId) -> TyId {
@@ -324,4 +545,28 @@ fn peel_try_ret_ast(
         }
     }
     Some(first)
+}
+
+impl Checker<'_, '_> {
+    pub(super) fn ctor_borrow_sources(
+        &mut self,
+        item: ItemRef,
+        variant: u32,
+        args: List,
+        state: &State,
+        extend_depth: Option<u32>,
+    ) -> Vec<BorrowSource> {
+        let arg_ids: Vec<u32> = self.body.list(args).to_vec();
+        let mut out = Vec::new();
+        for (idx, id) in arg_ids.into_iter().enumerate() {
+            let reborrow_mut = self.ctor_field_ref_mut(item, variant, idx) != Some(Mut::Not);
+            out.extend(self.expr_borrow_sources_inner(
+                ExprId(id),
+                state,
+                reborrow_mut,
+                extend_depth,
+            ));
+        }
+        dedup_sources(out)
+    }
 }

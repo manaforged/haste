@@ -1,3 +1,4 @@
+pub(super) mod closure_peel;
 mod sig;
 mod tuple;
 mod unwrap;
@@ -66,7 +67,7 @@ impl Checker<'_, '_> {
         self.expr_borrow_sources_inner(expr, state, true, extend_depth)
     }
 
-    fn expr_borrow_sources_inner(
+    pub(super) fn expr_borrow_sources_inner(
         &mut self,
         expr: ExprId,
         state: &State,
@@ -74,7 +75,7 @@ impl Checker<'_, '_> {
         extend_depth: Option<u32>,
     ) -> Vec<BorrowSource> {
         let ty = self.expr_ty(expr);
-        if ty != Ty::NONE && !self.ty_holds_borrow(ty) {
+        if ty != Ty::NONE && !self.ty_holds_borrow(ty) && !self.expr_is_capturing_rpit(expr) {
             return Vec::new();
         }
         match *self.body.expr(expr) {
@@ -126,11 +127,14 @@ impl Checker<'_, '_> {
                 self.copy_projected_borrow_sources(expr, base, state)
             }
             Expr::Path(_) => {
-                if let Some(local) = self.expr_plain_local(expr)
-                    && state.moved.get(local as usize).copied().unwrap_or(false)
-                    && let Some(cached) = self.temp_sources.get(&expr)
-                {
-                    return cached.clone();
+                if let Some(local) = self.expr_plain_local(expr) {
+                    if state.moved.get(local as usize).copied().unwrap_or(false)
+                        && let Some(cached) = self.temp_sources.get(&expr)
+                    {
+                        return cached.clone();
+                    }
+                    let sources = self.path_borrow_sources(expr, state, allow_mut_ref_reborrow);
+                    return self.path_deref_coercion_sources(expr, local, sources, state);
                 }
                 self.path_borrow_sources(expr, state, allow_mut_ref_reborrow)
             }
@@ -352,10 +356,9 @@ impl Checker<'_, '_> {
             {
                 return true;
             }
-            if self.is_closure_param(s.target) || self.is_param_local(s.target) {
-                return false;
-            }
-            !self.from_caller(s.target, s.through_ref)
+            !self.is_closure_param(s.target)
+                && !self.is_param_local(s.target)
+                && !self.from_caller(s.target, s.through_ref)
                 && self.ty_holds_borrow(self.local_ty(s.target))
         })
     }
@@ -432,11 +435,7 @@ impl Checker<'_, '_> {
         };
         if let Kind::Ref(_, inner) = *self.cx.types.kind(self.local_ty(*local))
             && self.is_ref_ty(inner)
-            && (self.typed.adjusts.get(&expr).is_some_and(|a| a.derefs > 0)
-                || matches!(
-                    self.typed.coercions.get(&expr),
-                    Some(crate::sema::infer::Coercion::Deref(..))
-                ))
+            && self.expr_derefs_ref(expr)
         {
             let mut joined: Vec<BorrowSource> = state
                 .loans
@@ -451,7 +450,9 @@ impl Checker<'_, '_> {
                 })
                 .collect();
             if joined.is_empty() {
-                if self.is_non_static_param(*local) {
+                if self.is_non_static_param(*local)
+                    && !self.is_peeled_static_shared_ref_param(expr, *local)
+                {
                     joined.push(BorrowSource {
                         target: *local,
                         steps: vec![PlaceStep::Deref],
@@ -462,7 +463,9 @@ impl Checker<'_, '_> {
                     });
                 } else {
                     for outer in state.loans.iter().filter(|l| l.holder == Some(*local)) {
-                        if self.is_non_static_param(outer.target) {
+                        if self.is_non_static_param(outer.target)
+                            || !self.is_ref_ty(self.local_ty(outer.target))
+                        {
                             joined.push(BorrowSource::from_loan(outer));
                         }
                     }
@@ -676,6 +679,9 @@ impl Checker<'_, '_> {
                     out.push(
                         self.combine_closure_loan_source(local, l, steps, tail_steps, mutable),
                     );
+                } else if self
+                    .unwrap_ref_place_container_loan(local, steps, l, mutable, state, &mut out)
+                {
                 } else if steps_conflict(&l.steps, tail_steps)
                     || tail_steps.is_empty()
                     || l.steps.is_empty()
@@ -702,6 +708,13 @@ impl Checker<'_, '_> {
                 });
             }
             return dedup_sources(out);
+        }
+        if p.through_ref
+            && !self.is_ref_ty(self.local_ty(local))
+            && !self.is_param_local(local)
+            && !self.is_closure_param(local)
+        {
+            return Vec::new();
         }
         vec![BorrowSource {
             target: local,
