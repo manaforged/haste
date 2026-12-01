@@ -111,13 +111,106 @@ pub(crate) fn meta_stamp(meta: &std::fs::Metadata) -> (u64, i128) {
 /// The byte size and modification timestamp of `path`, or none when unreadable.
 pub(crate) fn file_stamp(path: &Path) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
-    Some(meta_stamp(&meta))
+    Some(file_meta_stamp(path, &meta))
+}
+
+/// Computes [`file_stamp`] for each path in `paths` in parallel when `paths.len() >= 64`.
+pub(crate) fn file_stamps(paths: &[PathBuf]) -> Vec<FileStamp> {
+    let workers = crate::jobs().clamp(1, 8);
+    if paths.len() < 64 || workers <= 1 {
+        return paths.iter().map(|p| file_stamp(p)).collect();
+    }
+    let chunk = paths.len().div_ceil(workers);
+    crate::sync::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || slice.iter().map(|p| file_stamp(p)).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(paths.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => out.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        out
+    })
+}
+
+/// Returns whether every `(path, expected)` pair matches [`file_stamp`] on disk.
+pub(crate) fn stamps_match(watched: &[(PathBuf, FileStamp)], parallel: bool) -> bool {
+    let check = |slice: &[(PathBuf, FileStamp)]| {
+        slice
+            .iter()
+            .all(|(path, expected)| file_stamp(path) == *expected)
+    };
+    let workers = crate::jobs().clamp(1, 8);
+    if !parallel || watched.len() < 64 || workers <= 1 {
+        return check(watched);
+    }
+    let chunk = watched.len().div_ceil(workers);
+    crate::sync::scope(|scope| {
+        let handles: Vec<_> = watched
+            .chunks(chunk)
+            .map(|slice| scope.spawn(move || check(slice)))
+            .collect();
+        let mut ok = true;
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => ok &= res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        ok
+    })
+}
+
+/// Computes an `FxHasher` digest of a byte slice.
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = rustc_hash::FxHasher::default();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn file_meta_stamp(path: &Path, meta: &std::fs::Metadata) -> (u64, i128) {
+    let (len, nanos) = meta_stamp(meta);
+    let Ok(bytes) = std::fs::read(path) else {
+        return (len, nanos);
+    };
+    let hash = hash_bytes(&bytes);
+    (len, ((hash as i128) << 64) | i128::from(nanos as u64))
+}
+
+/// Computes an `FxHasher` digest of a string slice.
+pub(crate) fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = rustc_hash::FxHasher::default();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Computes a domain-separated keyed hash of an environment variable value so plaintext values stay off disk.
+pub(crate) fn hash_env_val(magic: &[u8; 8], name: &str, val: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = rustc_hash::FxHasher::default();
+    magic.hash(&mut hasher);
+    name.hash(&mut hasher);
+    0xffu8.hash(&mut hasher);
+    val.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The size and modification time of this program, whose changes make what the store kept stale.
 pub(crate) fn program() -> FileStamp {
     static PROGRAM: std::sync::OnceLock<FileStamp> = std::sync::OnceLock::new();
-    *PROGRAM.get_or_init(|| std::env::current_exe().ok().as_deref().and_then(file_stamp))
+    *PROGRAM.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let meta = std::fs::metadata(exe).ok()?;
+        Some(meta_stamp(&meta))
+    })
 }
 
 /// The directory that holds the build script output of `unit`: the script's `OUT_DIR`, its standard error, what it printed and the stamp that says when it is current.
@@ -129,7 +222,9 @@ pub fn dir(workspace: &Workspace, unit: usize) -> PathBuf {
     } else {
         "target"
     };
-    let profile = if crate::profile() == crate::outline::tree::Profile::Release {
+    let profile = if entry.side == Side::Target
+        && crate::profile() == crate::outline::tree::Profile::Release
+    {
         "release"
     } else {
         "debug"
@@ -466,9 +561,19 @@ fn build_script_inputs(manifest_dir: &Path, build_path: &Path, into: &mut Vec<Pa
         return;
     };
     let mut extras: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.extension().and_then(|ext| ext.to_str()) == Some("rs") && path.is_file()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if Path::new(&name).extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                return None;
+            }
+            let ft = entry.file_type().ok()?;
+            let path = entry.path();
+            if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+                Some(path)
+            } else {
+                None
+            }
         })
         .collect();
     extras.sort();
@@ -525,7 +630,7 @@ pub(crate) fn walk(path: &Path, into: &mut Vec<(PathBuf, u64, i128)>) {
         return;
     };
     if !meta.is_dir() {
-        let (len, nanos) = meta_stamp(&meta);
+        let (len, nanos) = file_meta_stamp(path, &meta);
         into.push((path.to_owned(), len, nanos));
         return;
     }

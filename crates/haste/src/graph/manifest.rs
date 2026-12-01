@@ -76,6 +76,7 @@ pub struct Manifest {
     pub name: String,
     pub version: Option<semver::Version>,
     pub edition: String,
+    pub resolver: Option<u8>,
     pub meta: PackageMeta,
     pub links: Option<String>,
     pub default_run: Option<String>,
@@ -410,29 +411,44 @@ pub fn workspace_of(dir: &Path) -> Result<Option<Table>> {
     Ok(Some(workspace))
 }
 
+fn read_manifest_table(dir: &Path) -> Option<Table> {
+    toml::from_str(&std::fs::read_to_string(dir.join(super::MANIFEST_FILE)).ok()?).ok()
+}
+
+fn profile_table<'a>(root: &'a Table, name: &str) -> Option<&'a Table> {
+    root.get("profile")?.get(name)?.as_table()
+}
+
 /// Reads `[profile.dev]` and `[profile.release]` overrides from `dir/Cargo.toml`, if present.
 pub fn profiles_of(dir: &Path) -> (ProfileOverride, ProfileOverride) {
-    let parse = |table: &Table, name: &str| {
-        let Some(prof) = table
-            .get("profile")
-            .and_then(Value::as_table)
-            .and_then(|p| p.get(name))
-            .and_then(Value::as_table)
-        else {
-            return ProfileOverride::default();
-        };
-        ProfileOverride {
+    let Some(root) = read_manifest_table(dir) else {
+        return Default::default();
+    };
+    let parse = |name| {
+        profile_table(&root, name).map_or_else(ProfileOverride::default, |prof| ProfileOverride {
             debug_assertions: flag(prof, &["debug-assertions", "debug_assertions"]),
             overflow_checks: flag(prof, &["overflow-checks", "overflow_checks"]),
+        })
+    };
+    (parse("dev"), parse("release"))
+}
+
+pub(crate) fn profile_panic_for(manifest_dir: &Path, release: bool) -> Option<String> {
+    let key = if release { "release" } else { "dev" };
+    let panic_in = |root: &Table| {
+        profile_table(root, key)
+            .and_then(|p| text(p, "panic"))
+            .filter(|s| matches!(*s, "unwind" | "abort"))
+            .map(str::to_owned)
+    };
+    for dir in manifest_dir.ancestors() {
+        if let Some(root) = read_manifest_table(dir)
+            && root.contains_key("workspace")
+        {
+            return panic_in(&root);
         }
-    };
-    let Ok(text_of) = std::fs::read_to_string(dir.join(super::MANIFEST_FILE)) else {
-        return Default::default();
-    };
-    let Ok(root) = toml::from_str::<Table>(&text_of) else {
-        return Default::default();
-    };
-    (parse(&root, "dev"), parse(&root, "release"))
+    }
+    read_manifest_table(manifest_dir).and_then(|root| panic_in(&root))
 }
 
 fn inherited_value<'a>(
@@ -469,6 +485,60 @@ fn inherited_text(package: &Table, workspace: Option<&Table>, key: &str) -> Stri
 
 fn edition_of(package: &Table, workspace: Option<&Table>) -> String {
     inherited_text_or(package, workspace, "edition", "2015")
+}
+
+fn resolver_of(table: &Table) -> Option<u8> {
+    match text(table, "resolver")? {
+        "1" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        _ => None,
+    }
+}
+
+#[path = "glob.rs"]
+mod glob;
+
+pub(crate) use glob::{member_glob_dirs, workspace_member_dirs};
+
+fn package_uses_resolver_v2(manifest: &Manifest) -> bool {
+    match manifest.resolver {
+        Some(1) => false,
+        Some(2 | 3) => true,
+        _ => manifest
+            .edition
+            .parse::<u32>()
+            .is_ok_and(|year| year >= 2021),
+    }
+}
+
+/// Whether feature resolution uses Cargo's v2/v3 host/target split for `workspace` and `members`.
+pub(super) fn uses_resolver_v2(
+    workspace: Option<&Table>,
+    top: &Path,
+    packages: &[super::Package],
+    members: &[usize],
+) -> bool {
+    if let Some(ws) = workspace {
+        if let Some(r) = resolver_of(ws) {
+            return matches!(r, 2 | 3);
+        }
+        let top_norm = normalize(top);
+        if let Some(root) = packages
+            .iter()
+            .find(|p| !p.locked.is_registry() && normalize(&p.manifest.dir) == top_norm)
+        {
+            return package_uses_resolver_v2(&root.manifest);
+        }
+        if let Ok(root_manifest) = read(&top_norm, Some(ws)) {
+            return package_uses_resolver_v2(&root_manifest);
+        }
+        return false;
+    }
+    let Some(&member) = members.first() else {
+        return true;
+    };
+    package_uses_resolver_v2(&packages[member].manifest)
 }
 
 fn package_meta(package: &Table, workspace: Option<&Table>) -> PackageMeta {
@@ -511,6 +581,7 @@ fn manifest_of(dir: &Path, root: &Table, workspace: Option<&Table>) -> Result<Ma
         dir: dir.to_owned(),
         version,
         edition: edition_of(package, workspace),
+        resolver: resolver_of(package),
         meta: package_meta(package, workspace),
         links: text(package, "links").map(str::to_owned),
         default_run: text(package, "default-run").map(str::to_owned),
