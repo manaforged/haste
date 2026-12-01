@@ -66,6 +66,9 @@ pub struct Context<'a> {
     crate_owners: Vec<Option<Arc<HashMap<(u32, Option<u32>), u32>>>>,
     crate_modules: Vec<Option<Arc<HashMap<(u32, u32), u32>>>>,
     crate_heads: Vec<Option<Arc<impls::Index>>>,
+    crate_heads_replayed: Vec<bool>,
+    module_of_local: HashMap<ItemRef, ModRef>,
+    trait_auto_local: std::cell::RefCell<HashMap<ItemRef, bool>>,
     headers_local: HashMap<impls::ImplRef, Arc<sig::ImplHeader>>,
     trait_members_local: std::cell::RefCell<HashMap<ItemRef, Arc<HashMap<&'a str, ItemRef>>>>,
     impl_members_local: std::cell::RefCell<HashMap<impls::ImplRef, Arc<HashMap<&'a str, ItemRef>>>>,
@@ -272,11 +275,6 @@ impl<'a> Context<'a> {
                     .is_none_or(|found| index as usize >= found.file.items.items.len())
             })
         };
-        Naming {
-            types: &self.types,
-            mine: &gone,
-            memo: HashMap::default(),
-        }
-        .touches(instance)
+        Naming::new(&self.types, &gone).touches(instance)
     }
 }

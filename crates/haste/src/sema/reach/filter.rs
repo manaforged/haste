@@ -45,6 +45,43 @@ pub(super) struct ReachFilter {
 }
 
 impl ReachFilter {
+    pub(super) fn forget_crates(
+        &mut self,
+        only_crates: Option<&[u32]>,
+        dead_items: &HashSet<ItemRef>,
+    ) {
+        match only_crates {
+            Some(crates) => {
+                let keep =
+                    |item: &ItemRef| !crates.contains(&item.krate) && !dead_items.contains(item);
+                self.seen_fixed_poly.retain(keep);
+                if !self.seen_sealed_sysroot.is_empty() {
+                    self.seen_sealed_sysroot.retain(keep);
+                    self.seen_sealed_log
+                        .retain(|item| self.seen_sealed_sysroot.contains(item));
+                }
+            }
+            None => {
+                self.seen_fixed_poly.clear();
+                self.seen_sealed_sysroot.clear();
+                self.seen_sealed_log.clear();
+            }
+        }
+    }
+
+    pub(super) fn seed_clone(&self) -> Self {
+        Self {
+            seen_fixed_poly: self.seen_fixed_poly.clone(),
+            seen_sealed_sysroot: self.seen_sealed_sysroot.clone(),
+            sealed_cache: self.sealed_cache.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn log_lens(&self) -> (usize, usize) {
+        (self.sealed_log.len(), self.seen_sealed_log.len())
+    }
+
     fn record_sealed(&mut self, item: ItemRef, info: SealInfo) {
         if self.sealed_cache.insert(item, info).is_none() {
             self.dirty.push((item, info));
@@ -577,7 +614,7 @@ pub(super) fn commit_filter_caller(
         && matches!(typed.tables, LazyTables::Poly(_) | LazyTables::CheckOnly(_))
     {
         filter.seen_fixed_poly.insert(caller.0);
-        if cx.outline.is_fixed(caller.0.krate) {
+        if cx.store.lookups.skip_warm_sysroot_bodies && cx.outline.is_fixed(caller.0.krate) {
             filter.mark_seen_sealed(caller.0);
         }
     }
