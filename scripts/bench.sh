@@ -3,25 +3,54 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/cargo.sh
 
+usage="usage: $0 [all|compute|build|self|live|workspace|rustc-perf] [--long] | $0 receipt KIND [KEY=VALUE...]"
+haste_bin="${HASTE_BIN:-${CARGO_TARGET_DIR:-target}/release/haste}"
+
+receipt_open() {
+    local kind=$1 sha dirty cpu dir kv
+    shift
+    sha=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+    dirty=$([ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] && echo 0 || echo 1)
+    cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || true)
+    dir="${HASTE_RECEIPTS:-receipts}/$kind/$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}"
+    mkdir -p "$dir"
+    {
+        printf '%s\t%s\n' haste_commit "$sha" haste_dirty "$dirty" \
+            haste_version "$("$haste_bin" --version 2>/dev/null || echo unknown)" \
+            os "$(uname -s)" arch "$(uname -m)" cpu "${cpu:-unknown}" cpus "$(cpu_count)" \
+            rustc "$(rustc --version)" date_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        for kv in "$@"; do printf '%s\t%s\n' "${kv%%=*}" "${kv#*=}"; done
+    } >"$dir/meta.tsv"
+    printf 'haste %s (dirty=%s) | %s %s, %s | %s\n\n' "${sha:0:12}" "$dirty" "$(uname -s)" "$(uname -m)" "${cpu:-unknown}" "$(rustc --version)" >"$dir/header.md"
+    printf '%s\n' "$dir"
+}
+
+if [ "${1:-}" = "receipt" ]; then
+    [ "$#" -ge 2 ] || { echo "$usage" >&2; exit 2; }
+    shift
+    receipt_open "$@"
+    exit 0
+fi
+
 suite="${HASTE_BENCH_SUITE:-all}"
 bench_long="${HASTE_BENCH_LONG:-0}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        all|compute|build|self) suite="$1"; shift ;;
+        all|compute|build|self|live|workspace|rustc-perf) suite="$1"; shift ;;
         --long) bench_long=1; shift ;;
         -h|--help)
-            echo "usage: $0 [all|compute|build|self] [--long]"
+            echo "$usage"
             exit 0
             ;;
         *)
-            echo "usage: $0 [all|compute|build|self] [--long]" >&2
+            echo "$usage" >&2
             exit 2
             ;;
     esac
 done
 
 build_haste </dev/null >/dev/null 2>&1 || { echo "haste does not build"; exit 2; }
-haste_bin="${HASTE_BIN:-${CARGO_TARGET_DIR:-target}/release/haste}"
+haste_bin="${HASTE_BIN:-$haste_bin}"
 cache_dir="${CARGO_TARGET_DIR:-target}/bench-cache"
 
 tmp=$(mktemp -d)
@@ -29,8 +58,9 @@ cargo_tmp="${CARGO_TARGET_DIR:-target}/bench-tmp-$$"
 mkdir -p "$cargo_tmp"
 trap 'rm -rf "$tmp" "$cargo_tmp"' EXIT
 
-echo "Host: $(uname -s) $(uname -m) | $(rustc --version)"
-echo
+receipt_dir=$(receipt_open "bench-$suite" "suite=$suite" "rounds=${HASTE_BENCH_ROUNDS:-5}" \
+    "cold=${HASTE_BENCH_COLD:-1}" "long=$bench_long" "compute_target_cpu=native" \
+    "workspace=${HASTE_BENCH_WORKSPACE:+private}")
 
 if [ "$suite" = "all" ] || [ "$suite" = "build" ]; then
     cp -R examples/hello "$cargo_tmp/hello"
@@ -38,6 +68,11 @@ if [ "$suite" = "all" ] || [ "$suite" = "build" ]; then
     cp tests/diff/Cargo.toml tests/diff/Cargo.lock "$cargo_tmp/diff/"
     cp -R tests/diff/src "$cargo_tmp/diff/src"
     cp tests/case_inputs.rs "$cargo_tmp/case_inputs.rs"
+fi
+
+if [ "$suite" = "all" ] || [ "$suite" = "live" ]; then
+    cp -R examples/live-server "$cargo_tmp/live"
+    rm -rf "$cargo_tmp/live/target"
 fi
 
 if [ "$suite" = "all" ] || [ "$suite" = "compute" ]; then
@@ -297,24 +332,48 @@ fn main() {
 EOF
 fi
 
-python3 - "$tmp" "$haste_bin" "$suite" "$cache_dir" "$cargo_tmp" "$bench_long" <<'PYEOF'
+tee "$receipt_dir/summary.md" <"$receipt_dir/header.md"
+python3 - "$tmp" "$haste_bin" "$suite" "$cache_dir" "$cargo_tmp" "$bench_long" "$receipt_dir" <<'PYEOF' | tee -a "$receipt_dir/summary.md"
+import atexit
+import contextlib
 import os
 import re
 import signal
+import socket
+import statistics
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
-tmp, haste_bin, suite, cache_dir, cargo_tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-bench_long = sys.argv[6] == "1"
+tmp, haste_bin, suite, cache_dir, cargo_tmp, long_flag, receipt_dir = sys.argv[1:8]
+bench_long = long_flag == "1"
 mult = 4 if bench_long else 1
 run_cold = os.environ.get("HASTE_BENCH_COLD", "1") != "0"
 rounds = max(1, int(os.environ.get("HASTE_BENCH_ROUNDS", "5")))
+baseline_rounds = max(rounds, 7)
+noop_rounds = 5
+daemon_ready_polls = 100
+live_start_s, live_edit_s, live_settle_s = 120.0, 30.0, 1.0
+workloads = ("sha256", "sieve", "sort", "scan", "fp_iter")
+rustc_o3 = ["rustc", "--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=native"]
+rustc_variants = {"c": rustc_o3, "m": rustc_o3 + ["-C", "panic=abort", "-C", "codegen-units=1", "-C", "lto=fat"]}
+quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 warm_haste_env = dict(os.environ)
 cargo_env = {k: v for k, v in os.environ.items() if k not in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")}
 cargo_env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
 cargo_env["CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] = ""
+
+runs = []
+
+def flush_runs():
+    with open(os.path.join(receipt_dir, "runs.tsv"), "w") as fh:
+        fh.write("key\trun\tms\n")
+        for key, idx, ms in runs:
+            fh.write(f"{key}\t{idx}\t{ms:.3f}\n")
+
+atexit.register(flush_runs)
 
 def isolated_haste_env(tag):
     if not run_cold:
@@ -329,277 +388,384 @@ try:
 except OSError:
     pass
 
-def cargo_cmd(sub, target_dir, manifest=None):
-    cmd = [cargo_bin, sub, "--quiet", "--locked"]
+def cargo_cmd(sub, target_dir, manifest=None, *extra):
+    cmd = [cargo_bin, sub, "--quiet", "--locked", *extra]
     if manifest is not None:
         cmd.extend(["--manifest-path", manifest])
     cmd.extend(["--target-dir", target_dir])
     return cmd
 
-def median_of(vals):
-    s = sorted(vals)
-    return s[len(s) // 2]
-
-def run_timed(cmd, env=None):
+def timed(key, cmd, env=None, expect=None, timeout=None, capture_err=False):
     t0 = time.perf_counter()
-    subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    return (time.perf_counter() - t0) * 1000.0
+    res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE if capture_err else subprocess.DEVNULL, text=True, check=True, timeout=timeout)
+    ms = (time.perf_counter() - t0) * 1000.0
+    runs.append((key, sum(1 for k, _, _ in runs if k == key), ms))
+    if expect is not None and res.stdout.strip() != expect:
+        sys.exit(f"NONDETERMINISTIC output for {cmd}: {expect!r} vs {res.stdout.strip()!r}")
+    return ms
 
-def median_ms(n, cmd, env=None):
-    return median_of(run_timed(cmd, env=env) for _ in range(n))
+def samples(n, key, cmd, env=None):
+    return [timed(key, cmd, env=env) for _ in range(n)]
 
-def median_ms_warmed(n, cmd, env=None):
-    run_timed(cmd, env=env)
-    return median_ms(n, cmd, env=env)
-
-def median_ms_checked(n, cmd, env=None):
-    warm = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
-    out = warm.stdout.strip()
-    times = []
-    for _ in range(n):
-        t0 = time.perf_counter()
-        res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
-        times.append((time.perf_counter() - t0) * 1000.0)
-        val = res.stdout.strip()
-        if val != out:
-            print(f"NONDETERMINISTIC output for {cmd}: {out!r} vs {val!r}", file=sys.stderr)
-            sys.exit(1)
-    return median_of(times), out
+def output_of(cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True).stdout.strip()
 
 def fmt_ms(ms):
     if ms >= 1000.0:
-        return f"{ms / 1000.0:.1f} s"
+        return f"{ms / 1000.0:.2f} s"
     if ms >= 100.0:
         return f"{round(ms)} ms"
     return f"{ms:.1f} ms"
 
-def fmt_net_raw(net_ms, raw_ms):
-    return f"{fmt_ms(net_ms)} (raw {fmt_ms(raw_ms)})"
+def fmt_stat(vals, base=0.0):
+    net = [max(0.0, v - base) for v in vals]
+    if len(net) == 1:
+        return f"{fmt_ms(net[0])} (n=1)"
+    return f"{fmt_ms(statistics.median(net))} ({fmt_ms(min(net))}–{fmt_ms(max(net))})"
 
-def print_build_table(title, rows, has_prev):
-    if has_prev:
-        print()
+def ratio(a, b, base_a=0.0, base_b=0.0):
+    num = max(0.0, statistics.median(a) - base_a)
+    return num / max(statistics.median(b) - base_b, 1e-3)
+
+def print_table(title, header, rows):
+    print()
     print(title)
     print()
-    print("| Benchmark | haste | cargo | Speedup |")
-    print("| --- | ---: | ---: | ---: |")
-    for label, h_ms, c_ms in rows:
-        speedup = f"{c_ms / max(h_ms, 1e-6):.1f}x"
-        print(f"| {label} | {fmt_ms(h_ms)} | {fmt_ms(c_ms)} | {speedup} |")
+    print("| " + " | ".join(header) + " |")
+    print("| --- |" + " ---: |" * (len(header) - 1))
+    for row in rows:
+        print("| " + " | ".join(row) + " |")
 
-def write_edit(path, orig_src, needle, value):
-    new_src = orig_src.replace(needle, f"(x + {value})", 1)
-    assert new_src != orig_src, f"failed to mutate {path}"
-    path.write_text(new_src)
+def build_rows(rows):
+    return [(label, fmt_stat(h), fmt_stat(c), f"{ratio(c, h):.1f}x") for label, h, c in rows]
 
-sections = 0
+def edit_loop(section, apply_edit, indices, cmds):
+    out = {key: [] for key, _, _ in cmds}
+    for i in indices:
+        apply_edit(i)
+        for key, cmd, env in (cmds if i % 2 else cmds[::-1]):
+            out[key].append(timed(f"{section}/{key}", cmd, env=env))
+    return out
 
-if suite in ("all", "build"):
+@contextlib.contextmanager
+def daemon(section, path, env, args=()):
+    stop = lambda: subprocess.run([haste_bin, "serve", "stop", path], env=env, **quiet)
+    prev = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    def on_signal(signum, _frame):
+        stop()
+        sys.exit(128 + signum)
+    for s in prev:
+        signal.signal(s, on_signal)
+    try:
+        start = timed(f"{section}/daemon-start", [haste_bin, "build", "--daemon", *args, path], env=env)
+        for _ in range(daemon_ready_polls):
+            st = subprocess.run([haste_bin, "serve", "status", path], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            if "pid=" in st.stdout:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("haste serve daemon did not become ready")
+        yield start
+    finally:
+        stop()
+        for s, handler in prev.items():
+            signal.signal(s, handler)
+
+def bench_build():
     hello_dir = os.path.join(cargo_tmp, "hello")
     diff_dir = os.path.join(cargo_tmp, "diff")
     diff_manifest = os.path.join(diff_dir, "Cargo.toml")
     diff_main = Path(diff_dir) / "src" / "main.rs"
-    case_count = sum(
-        len(re.findall(r'"case_[a-zA-Z0-9_]+"', p.read_text()))
-        for p in (Path(diff_dir) / "src").glob("*.rs")
-    )
-    cargo_check_target = os.path.join(cargo_tmp, "cargo_check_target")
+    case_count = sum(len(re.findall(r'"case_[a-zA-Z0-9_]+"', p.read_text())) for p in (Path(diff_dir) / "src").glob("*.rs"))
     cargo_build_target = os.path.join(cargo_tmp, "cargo_build_target")
     haste_out_bin = os.path.join(cargo_tmp, "diff_haste_out")
-    check_haste_env = isolated_haste_env("check")
-    emit_haste_env = isolated_haste_env("emit")
-    daemon_haste_env = isolated_haste_env("daemon")
-    haste_check_cmd = [haste_bin, "build", diff_dir]
-    haste_daemon_cmd = [haste_bin, "build", "--daemon", diff_dir]
-    haste_emit_cmd = [haste_bin, "build", "-o", haste_out_bin, diff_dir]
-    cargo_check_cmd = cargo_cmd("check", cargo_check_target, diff_manifest)
-    cargo_build_cmd = cargo_cmd("build", cargo_build_target, diff_manifest)
-
-    h_check_empty = None
-    h_emit_empty = None
+    check_env, emit_env, daemon_env = (isolated_haste_env(t) for t in ("check", "emit", "daemon"))
+    cmds = {
+        "haste-check": ([haste_bin, "build", diff_dir], check_env),
+        "cargo-check": (cargo_cmd("check", os.path.join(cargo_tmp, "cargo_check_target"), diff_manifest), cargo_env),
+        "haste-emit": ([haste_bin, "build", "-o", haste_out_bin, diff_dir], emit_env),
+        "cargo-build": (cargo_cmd("build", cargo_build_target, diff_manifest), cargo_env),
+    }
+    empty = {}
     if run_cold:
-        empty_check_env = isolated_haste_env("empty_check")
-        empty_emit_env = isolated_haste_env("empty_emit")
-        h_check_empty = run_timed(haste_check_cmd, env=empty_check_env)
-        h_emit_empty = run_timed(haste_emit_cmd, env=empty_emit_env)
-        for env in (check_haste_env, emit_haste_env, daemon_haste_env):
-            subprocess.run([haste_bin, "build", hello_dir], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-
-    h_check_cold = run_timed(haste_check_cmd, env=check_haste_env)
-    c_check_cold = run_timed(cargo_check_cmd, env=cargo_env)
-    h_emit_cold = run_timed(haste_emit_cmd, env=emit_haste_env)
-    c_build_cold = run_timed(cargo_build_cmd, env=cargo_env)
-
-    h_check_noop = median_ms(5, haste_check_cmd, env=check_haste_env)
-    c_check_noop = median_ms(5, cargo_check_cmd, env=cargo_env)
-    h_emit_noop = median_ms(5, haste_emit_cmd, env=emit_haste_env)
-    c_build_noop = median_ms(5, cargo_build_cmd, env=cargo_env)
+        for key in ("haste-check", "haste-emit"):
+            empty[key] = [timed(f"diff/empty/{key}", cmds[key][0], env=isolated_haste_env(f"empty_{key}"))]
+        for env in (check_env, emit_env, daemon_env):
+            subprocess.run([haste_bin, "build", hello_dir], env=env, check=True, **quiet)
+    first = {key: [timed(f"diff/first/{key}", cmd, env=env)] for key, (cmd, env) in cmds.items()}
+    noop = {key: samples(noop_rounds, f"diff/noop/{key}", cmd, env) for key, (cmd, env) in cmds.items()}
 
     orig_src = diff_main.read_text()
     needle = "(x + 3)"
     assert needle in orig_src, f"expected {needle!r} in {diff_main}"
     seed = int(time.time()) % 100_000
-    h_check_edits, c_check_edits = [], []
-    h_emit_edits, c_build_edits = [], []
-    h_daemon_edits, c_daemon_check_edits = [], []
-    for i in range(1, 4):
-        write_edit(diff_main, orig_src, needle, seed + i * 10)
-        h_check_edits.append(run_timed(haste_check_cmd, env=check_haste_env))
-        c_check_edits.append(run_timed(cargo_check_cmd, env=cargo_env))
-        h_emit_edits.append(run_timed(haste_emit_cmd, env=emit_haste_env))
-        c_build_edits.append(run_timed(cargo_build_cmd, env=cargo_env))
+    def apply_edit(i):
+        new_src = orig_src.replace(needle, f"(x + {seed + i * 10})", 1)
+        assert new_src != orig_src, f"failed to mutate {diff_main}"
+        diff_main.write_text(new_src)
+    cargo_out_bin = os.path.join(cargo_build_target, "debug", "diff" + (".exe" if os.name == "nt" else ""))
+    prev_out = [subprocess.check_output([haste_out_bin], stderr=subprocess.DEVNULL)]
+    def apply_checked(i):
+        if i > 1:
+            h_out = subprocess.check_output([haste_out_bin], stderr=subprocess.DEVNULL)
+            assert h_out == subprocess.check_output([cargo_out_bin], stderr=subprocess.DEVNULL), f"edit {i - 1}: haste output differed from cargo output"
+            assert h_out != prev_out[0], f"edit {i - 1}: rebuilt executable output did not change"
+            prev_out[0] = h_out
+        if i <= rounds:
+            apply_edit(i)
+    edits = edit_loop("diff/edit", apply_checked, range(1, rounds + 1), [(k, *cmds[k]) for k in cmds])
+    apply_checked(rounds + 1)
+    rows = []
     if os.name == "posix":
-        def stop_daemon():
-            subprocess.run([haste_bin, "serve", "stop", diff_dir], env=daemon_haste_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        def on_signal(signum, _frame):
-            stop_daemon()
-            sys.exit(128 + signum)
-        signal.signal(signal.SIGINT, on_signal)
-        signal.signal(signal.SIGTERM, on_signal)
-        try:
-            subprocess.run(haste_daemon_cmd, env=daemon_haste_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            for _ in range(100):
-                st = subprocess.run([haste_bin, "serve", "status", diff_dir], env=daemon_haste_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                if "pid=" in st.stdout:
-                    break
-                time.sleep(0.1)
-            else:
-                sys.exit("haste serve daemon did not become ready")
-            for i in range(4, 7):
-                write_edit(diff_main, orig_src, needle, seed + i * 10)
-                h_daemon_edits.append(run_timed(haste_daemon_cmd, env=daemon_haste_env))
-                c_daemon_check_edits.append(run_timed(cargo_check_cmd, env=cargo_env))
-        finally:
-            stop_daemon()
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-    h_check_edit = median_of(h_check_edits)
-    c_check_edit = median_of(c_check_edits)
-    h_emit_edit = median_of(h_emit_edits)
-    c_build_edit = median_of(c_build_edits)
-
-    rows = [
-        ("Single-line edit (`haste build` vs `cargo check`)", h_check_edit, c_check_edit),
-        ("Single-line edit (`haste build -o` vs `cargo build`)", h_emit_edit, c_build_edit),
+        with daemon("diff", diff_dir, daemon_env):
+            d = edit_loop("diff/daemon-edit", apply_edit, range(rounds + 1, 2 * rounds + 1),
+                          [("haste-daemon", [haste_bin, "build", "--daemon", diff_dir], daemon_env), ("cargo-check", *cmds["cargo-check"])])
+        rows.append(("Single-line edit (`haste build --daemon` vs `cargo check`)", d["haste-daemon"], d["cargo-check"]))
+    rows += [
+        ("Single-line edit (`haste build` vs `cargo check`)", edits["haste-check"], edits["cargo-check"]),
+        ("Single-line edit (`haste build -o` vs `cargo build`)", edits["haste-emit"], edits["cargo-build"]),
+        ("Unchanged no-op (`haste build` vs `cargo check`)", noop["haste-check"], noop["cargo-check"]),
+        ("Unchanged no-op (`haste build -o` vs `cargo build`)", noop["haste-emit"], noop["cargo-build"]),
     ]
-    if h_daemon_edits:
-        rows.insert(0, ("Single-line edit (`haste build --daemon` vs `cargo check`)", median_of(h_daemon_edits), median_of(c_daemon_check_edits)))
-    rows.extend([
-        ("Unchanged no-op (`haste build` vs `cargo check`)", h_check_noop, c_check_noop),
-        ("Unchanged no-op (`haste build -o` vs `cargo build`)", h_emit_noop, c_build_noop),
-    ])
+    first_label = "First project build, stdlib indexed" if run_cold else "Warm cache"
     if run_cold:
-        rows.extend([
-            ("Empty HASTE_HOME (`haste build` vs `cargo check`)", h_check_empty, c_check_cold),
-            ("Empty HASTE_HOME (`haste build -o` vs `cargo build`)", h_emit_empty, c_build_cold),
-            ("First project build, stdlib indexed (`haste build` vs `cargo check`)", h_check_cold, c_check_cold),
-            ("First project build, stdlib indexed (`haste build -o` vs `cargo build`)", h_emit_cold, c_build_cold),
-        ])
-    else:
-        rows.extend([
-            ("Warm cache (`haste build` vs `cargo check`)", h_check_cold, c_check_cold),
-            ("Warm cache (`haste build -o` vs `cargo build`)", h_emit_cold, c_build_cold),
-        ])
-    print_build_table(f"### Build Speed (`tests/diff`, {case_count} fns)", rows, sections > 0)
-    sections += 1
-
-if suite in ("all", "self"):
-    haste_self_cmd = [haste_bin, "build", "."]
-    if run_cold:
-        self_haste_env = isolated_haste_env("self")
-        self_cargo_check_target = os.path.join(cargo_tmp, "self_cargo_check_target")
-        self_cargo_build_target = os.path.join(cargo_tmp, "self_cargo_build_target")
-        cargo_self_check_cmd = cargo_cmd("check", self_cargo_check_target)
-        cargo_self_build_cmd = cargo_cmd("build", self_cargo_build_target)
-        h_self_cold = run_timed(haste_self_cmd, env=self_haste_env)
-        c_self_check_cold = run_timed(cargo_self_check_cmd, env=cargo_env)
-        c_self_build_cold = run_timed(cargo_self_build_cmd, env=cargo_env)
-    else:
-        self_haste_env = warm_haste_env
-        self_cargo_check_target = os.path.join(cache_dir, "self_cargo_check")
-        self_cargo_build_target = os.path.join(cache_dir, "self_cargo")
-        os.makedirs(self_cargo_check_target, exist_ok=True)
-        os.makedirs(self_cargo_build_target, exist_ok=True)
-        cargo_self_check_cmd = cargo_cmd("check", self_cargo_check_target)
-        cargo_self_build_cmd = cargo_cmd("build", self_cargo_build_target)
-        procs = [
-            subprocess.Popen(haste_self_cmd, env=self_haste_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-            subprocess.Popen(cargo_self_check_cmd, env=cargo_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-            subprocess.Popen(cargo_self_build_cmd, env=cargo_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+        rows += [
+            ("Empty HASTE_HOME (`haste build` vs `cargo check`)", empty["haste-check"], first["cargo-check"]),
+            ("Empty HASTE_HOME (`haste build -o` vs `cargo build`)", empty["haste-emit"], first["cargo-build"]),
         ]
+    rows += [
+        (f"{first_label} (`haste build` vs `cargo check`)", first["haste-check"], first["cargo-check"]),
+        (f"{first_label} (`haste build -o` vs `cargo build`)", first["haste-emit"], first["cargo-build"]),
+    ]
+    print_table(f"### Build Speed (`tests/diff`, {case_count} cases, median (min–max) of {rounds} edits / {noop_rounds} no-ops)",
+                ["Benchmark", "haste", "cargo", "Speedup"], build_rows(rows))
+
+def bench_self():
+    haste_cmd = [haste_bin, "build", "."]
+    rows = []
+    if run_cold:
+        env = isolated_haste_env("self")
+        cargo_check = cargo_cmd("check", os.path.join(cargo_tmp, "self_cargo_check_target"))
+        rows.append(("Cold debug (`haste build` vs `cargo check`)", [timed("self/cold/haste", haste_cmd, env=env)], [timed("self/cold/cargo", cargo_check, env=cargo_env)]))
+    else:
+        env = warm_haste_env
+        target = os.path.join(cache_dir, "self_cargo_check")
+        os.makedirs(target, exist_ok=True)
+        cargo_check = cargo_cmd("check", target)
+        procs = [subprocess.Popen(haste_cmd, env=env, **quiet), subprocess.Popen(cargo_check, env=cargo_env, **quiet)]
         if any(p.wait() != 0 for p in procs):
             sys.exit(1)
-        h_self_cold = None
-        c_self_check_cold = None
-        c_self_build_cold = None
-    h_self_noop = median_ms(5, haste_self_cmd, env=self_haste_env)
-    c_self_check_noop = median_ms(5, cargo_self_check_cmd, env=cargo_env)
-    c_self_build_noop = median_ms(5, cargo_self_build_cmd, env=cargo_env)
+    rows.append(("Unchanged no-op (`haste build` vs `cargo check`)", samples(noop_rounds, "self/noop/haste", haste_cmd, env), samples(noop_rounds, "self/noop/cargo", cargo_check, cargo_env)))
+    print_table("### Self-Host Check Speed (`.`)", ["Benchmark", "haste", "cargo", "Speedup"], build_rows(rows))
 
-    self_rows = []
-    if h_self_cold is not None:
-        self_rows.append(("Cold debug (`haste build` vs `cargo check`)", h_self_cold, c_self_check_cold))
-        self_rows.append(("Cold debug (`haste build` vs `cargo build`)", h_self_cold, c_self_build_cold))
-    self_rows.append(("Unchanged no-op (`haste build` vs `cargo check`)", h_self_noop, c_self_check_noop))
-    self_rows.append(("Unchanged no-op (`haste build` vs `cargo build`)", h_self_noop, c_self_build_noop))
-    print_build_table("### Self-Host Build Speed (`.`)", self_rows, sections > 0)
-    sections += 1
+def bench_workspace(root):
+    leaf = Path(root) / os.environ["HASTE_BENCH_LEAF"]
+    public = Path(root) / os.environ["HASTE_BENCH_PUBLIC"]
+    originals = {leaf: leaf.read_text(), public: public.read_text()}
+    oneshot_env, daemon_env = isolated_haste_env("ws_oneshot"), isolated_haste_env("ws_daemon")
+    cargo_check = ("cargo-check", cargo_cmd("check", os.path.join(cargo_tmp, "ws_cargo_target"), os.path.join(root, "Cargo.toml"), "--workspace"), cargo_env)
+    edits = {
+        "leaf": (leaf, lambda i: f"\n#[allow(dead_code)]\nfn haste_bench_edit() -> u32 {{ {i} }}\n"),
+        "public": (public, lambda i: f"\npub struct HasteBenchEdit{i}(pub u32);\n"),
+    }
+    def editor(kind):
+        path, text = edits[kind]
+        return lambda i: path.write_text(originals[path] + text(i))
+    try:
+        cold_h = [timed("ws/cold/haste", [haste_bin, "build", root], env=oneshot_env)]
+        cold_c = [timed("ws/cold/cargo-check", cargo_check[1], env=cargo_env)]
+        results = {}
+        for kind in edits:
+            results[kind] = edit_loop(f"ws/{kind}", editor(kind), range(1, rounds + 1), [("haste", [haste_bin, "build", root], oneshot_env), cargo_check])
+        with daemon("ws", root, daemon_env) as start:
+            for kind in edits:
+                results[kind].update(edit_loop(f"ws/{kind}-daemon", editor(kind), range(rounds + 1, 2 * rounds + 1), [("haste-daemon", [haste_bin, "build", "--daemon", root], daemon_env)]))
+    finally:
+        for path, src in originals.items():
+            path.write_text(src)
+    rows = [("Cold check (`haste build` vs `cargo check --workspace`)", fmt_stat(cold_h), fmt_stat(cold_c), "-", "-"),
+            ("Daemon cold start (`haste build --daemon`)", fmt_stat([start]), "-", "-", "-")]
+    for kind, label in (("leaf", "Leaf private-item edit"), ("public", "Public type added")):
+        r = results[kind]
+        rows.append((label, fmt_stat(r["haste-daemon"]), fmt_stat(r["haste"]), fmt_stat(r["cargo-check"]), f"{ratio(r['cargo-check'], r['haste-daemon']):.1f}x"))
+    print_table(f"### Workspace edits (`HASTE_BENCH_WORKSPACE`, median (min–max) of {rounds})",
+                ["Benchmark", "haste --daemon", "haste one-shot", "cargo check --workspace", "Daemon speedup"], rows)
 
-if suite in ("all", "compute"):
-    empty_dir = os.path.join(tmp, "empty")
-    empty_haste = os.path.join(tmp, "empty_haste")
-    empty_rustc = os.path.join(tmp, "empty_rustc")
-    empty_rustc_matched = os.path.join(tmp, "empty_rustc_matched")
-    empty_main = os.path.join(empty_dir, "src", "main.rs")
-    compute_dir = os.path.join(tmp, "compute")
-    compute_haste = os.path.join(tmp, "compute_haste")
-    compute_rustc = os.path.join(tmp, "compute_rustc")
-    compute_rustc_matched = os.path.join(tmp, "compute_rustc_matched")
-    src_main = os.path.join(compute_dir, "src", "main.rs")
-    procs = [
-        subprocess.Popen([haste_bin, "--release", "build", "-o", empty_haste, empty_dir], env=warm_haste_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen(["rustc", "-C", "opt-level=3", "--edition=2021", empty_main, "-o", empty_rustc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "panic=abort", "--edition=2021", empty_main, "-o", empty_rustc_matched], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen([haste_bin, "--release", "build", "-o", compute_haste, compute_dir], env=warm_haste_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen(["rustc", "-C", "opt-level=3", "--edition=2021", src_main, "-o", compute_rustc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-        subprocess.Popen(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "panic=abort", "--edition=2021", src_main, "-o", compute_rustc_matched], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-    ]
+def tried(key, cmd, env=None, timeout=300):
+    try:
+        return timed(key, cmd, env=env, timeout=timeout, capture_err=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        if receipt_dir:
+            with open(os.path.join(receipt_dir, "errors.log"), "a") as f:
+                detail = f"timeout {timeout}s" if isinstance(e, subprocess.TimeoutExpired) else f"exit {e.returncode}: {(e.stderr or '').strip()[:400]}"
+                f.write(f"{key}\t{detail}\n")
+        return None
+
+def bench_rustc_perf(root):
+    import json, shutil
+    bench_dir = Path(root) / "collector" / "compile-benchmarks"
+    names = sorted(d.name for d in bench_dir.iterdir() if (d / "perf-config.json").is_file()
+                   and json.loads((d / "perf-config.json").read_text()).get("category") == "primary")
+    rows, covered = [], 0
+    for name in names:
+        env = isolated_haste_env(f"rustc_perf_{name}")
+        subprocess.run([haste_bin, "build", "examples/hello"], env=env, **quiet)
+        work = Path(cargo_tmp).resolve() / "rustc-perf" / name
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.copytree(bench_dir / name, work)
+        opts = json.loads((work / "perf-config.json").read_text()).get("cargo_opts", "").split()
+        manifest = str(work / "Cargo.toml")
+        subprocess.run([cargo_bin, "fetch", "--locked", "--manifest-path", manifest], env=cargo_env, **quiet)
+        full_c = cargo_cmd("check", str(work / "t-full"), manifest, *opts)
+        incr_c = cargo_cmd("check", str(work / "t-incr"), manifest, *opts)
+        haste_c = [haste_bin, "build", *opts, "--manifest-path", manifest]
+        key = f"rustc-perf/{name}"
+        r = {"cargo Full": tried(f"{key}/cargo-full", full_c, {**cargo_env, "CARGO_INCREMENTAL": "0"}),
+             "cargo IncrFull": tried(f"{key}/cargo-incr-full", incr_c, {**cargo_env, "CARGO_INCREMENTAL": "1"}),
+             "haste Full": tried(f"{key}/haste-full", haste_c, env)}
+        r["cargo IncrUnchanged"] = tried(f"{key}/cargo-unchanged", incr_c, {**cargo_env, "CARGO_INCREMENTAL": "1"})
+        r["haste IncrUnchanged"] = None if r["haste Full"] is None else tried(f"{key}/haste-unchanged", haste_c, env)
+        patched = {"cargo": [], "haste": [], "haste --daemon": []}
+        for patch in sorted(work.glob("*.patch")):
+            apply = lambda rev: subprocess.run(["patch", "-p1", "-s", *(["-R"] if rev else []), "-i", str(patch)], cwd=work, check=True, **quiet)
+            apply(False)
+            patched["cargo"].append(tried(f"{key}/{patch.stem}/cargo", incr_c, {**cargo_env, "CARGO_INCREMENTAL": "1"}))
+            patched["haste"].append(None if r["haste Full"] is None else tried(f"{key}/{patch.stem}/haste", haste_c, env))
+            apply(True)
+            tried(f"{key}/{patch.stem}/cargo-reset", incr_c, {**cargo_env, "CARGO_INCREMENTAL": "1"})
+            if r["haste Full"] is not None:
+                tried(f"{key}/{patch.stem}/haste-reset", haste_c, env)
+            daemon_c = [haste_bin, "build", "--daemon", *opts, "--manifest-path", manifest]
+            if r["haste Full"] is None:
+                patched["haste --daemon"].append(None)
+                continue
+            try:
+                with daemon(f"{key}/{patch.stem}", str(work), env, opts):
+                    tried(f"{key}/{patch.stem}/haste-daemon-warm", daemon_c, env)
+                    apply(False)
+                    patched["haste --daemon"].append(tried(f"{key}/{patch.stem}/haste-daemon", daemon_c, env))
+                    apply(True)
+            except subprocess.CalledProcessError:
+                patched["haste --daemon"].append(None)
+        for tool, vals in patched.items():
+            r[f"{tool} IncrPatched"] = "n/a" if not vals else None if None in vals else statistics.median(vals)
+        ok = all(v is not None for k, v in r.items() if k.startswith("haste"))
+        covered += ok and r["cargo Full"] is not None
+        rows.append((f"`{name}`", *(r[k] if r[k] == "n/a" else fmt_ms(r[k]) if r[k] is not None else "fails" for k in
+                    ("haste Full", "cargo Full", "cargo IncrFull", "haste IncrUnchanged", "cargo IncrUnchanged", "haste IncrPatched", "haste --daemon IncrPatched", "cargo IncrPatched"))))
+        shutil.rmtree(work, ignore_errors=True)
+        if env is not warm_haste_env:
+            shutil.rmtree(env["HASTE_HOME"], ignore_errors=True)
+    commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True).stdout.strip()
+    print_table(f"### rustc-perf primary benchmarks (`rust-lang/rustc-perf` at `{commit[:12]}`, Check profile, one end-to-end wall-time run per scenario; {covered} / {len(names)} crates check with haste)",
+                ["Benchmark", "haste Full", "cargo check Full", "cargo check IncrFull", "haste IncrUnchanged", "cargo IncrUnchanged",
+                 "haste IncrPatched", "haste --daemon IncrPatched", "cargo IncrPatched"], rows)
+
+def bench_live():
+    live_dir = os.path.join(cargo_tmp, "live")
+    main = Path(live_dir) / "src" / "main.rs"
+    orig = main.read_text()
+    marker, head = '"v1:', "fn handle() -> &'static str {"
+    assert marker in orig and head in orig, f"expected {marker!r} and {head!r} in {main}"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    def body():
+        try:
+            return urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1).read().decode()
+        except OSError:
+            return ""
+    def wait_for(tag, limit):
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < limit:
+            b = body()
+            if f"{tag}:" in b:
+                return (time.perf_counter() - t0) * 1000.0, b.split(" ", 1)[0]
+            time.sleep(0.001)
+        sys.exit(f"live-server never served {tag!r}")
+    proc = subprocess.Popen([haste_bin, "run", "--watch", live_dir, "--", f"127.0.0.1:{port}"], env=isolated_haste_env("live"), start_new_session=True, **quiet)
+    reload_ms, recover_ms = [], []
+    try:
+        _, pid = wait_for("v1", live_start_s)
+        for i in range(1, rounds + 1):
+            tag = f"r{i}"
+            main.write_text(orig.replace(marker, f'"{tag}:'))
+            ms, got = wait_for(tag, live_edit_s)
+            reload_ms.append(ms)
+            runs.append(("live/body-edit", i - 1, ms))
+            main.write_text(orig.replace(marker, f'"{tag}x:').replace(head, head + ' let _: u32 = "";', 1))
+            time.sleep(live_settle_s)
+            stale = body()
+            assert f"{tag}:" in stale, f"round {i}: compile error stopped the previous code: {stale!r}"
+            main.write_text(orig.replace(marker, f'"{tag}y:'))
+            ms, got2 = wait_for(f"{tag}y", live_edit_s)
+            recover_ms.append(ms)
+            runs.append(("live/error-recover", i - 1, ms))
+            assert got == pid == got2, f"round {i}: pid changed {pid} -> {got} -> {got2}"
+    finally:
+        main.write_text(orig)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    print_table(f"### Live hot-reload (`examples/live-server`, save-to-first-changed-response, median (min–max) of {rounds})",
+                ["Benchmark", "haste run --watch", "Same PID"], [
+                    ("Body edit in `handle()`", fmt_stat(reload_ms), "yes"),
+                    ("Compile error, then fix", fmt_stat(recover_ms), "yes"),
+                ])
+
+def bench_compute():
+    dirs = {"empty": os.path.join(tmp, "empty"), "compute": os.path.join(tmp, "compute")}
+    bins = {(name, key): os.path.join(tmp, f"{name}_{key}") for name in dirs for key in ("h", *rustc_variants)}
+    procs = []
+    for name, src_dir in dirs.items():
+        procs.append(subprocess.Popen([haste_bin, "--release", "build", "-o", bins[name, "h"], src_dir], env=warm_haste_env, **quiet))
+        for key, flags in rustc_variants.items():
+            procs.append(subprocess.Popen(flags + [os.path.join(src_dir, "src", "main.rs"), "-o", bins[name, key]], **quiet))
     if any(p.wait() != 0 for p in procs):
         sys.exit(1)
-
-    baseline_rounds = max(rounds, 7)
-    h_base = median_ms_warmed(baseline_rounds, [empty_haste])
-    c_base = median_ms_warmed(baseline_rounds, [empty_rustc])
-    m_base = median_ms_warmed(baseline_rounds, [empty_rustc_matched])
-
-    if sections:
-        print()
+    keys = ("h", *rustc_variants)
+    base = {}
+    for key in keys:
+        output_of([bins["empty", key]])
+        base[key] = statistics.median(samples(baseline_rounds, f"compute/empty/{key}", [bins["empty", key]]))
+    rows = []
+    for work in workloads:
+        cmds = [(key, [bins["compute", key], work, str(mult)]) for key in keys]
+        outs = {key: output_of(cmd) for key, cmd in cmds}
+        if len(set(outs.values())) != 1:
+            sys.exit(f"MISMATCH on {work}: {outs}")
+        times = {key: [] for key in keys}
+        for r in range(rounds):
+            for key, cmd in cmds[r % 3:] + cmds[:r % 3]:
+                times[key].append(timed(f"compute/{work}/{key}", cmd, expect=outs[key]))
+        h, c, m = (times[k] for k in keys)
+        rows.append((f"`{work}`", fmt_stat(h, base["h"]), fmt_stat(c, base["c"]), f"{ratio(h, c, base['h'], base['c']):.2f}x",
+                     fmt_stat(m, base["m"]), f"{ratio(h, m, base['h'], base['m']):.2f}x",
+                     " / ".join(fmt_ms(statistics.median(times[k])) for k in keys), f"exact match (`{outs['h']}`)"))
     scale_label = f"long ({mult}x)" if bench_long else "default"
-    print(f"### AOT Codegen Runtime (`haste --release` vs `rustc`, median of {rounds}, warmed, scale={scale_label})")
     print()
-    print(
-        f"Empty-main startup baseline (median of {baseline_rounds}, warmed): "
-        f"`haste --release` = {fmt_ms(h_base)} | `rustc -O3` = {fmt_ms(c_base)} | `rustc -O3 native+abort` = {fmt_ms(m_base)}"
-    )
-    print()
-    print("| Workload | haste --release (net / raw) | rustc -O3 (net / raw) | vs -O3 | rustc -O3 native+abort (net / raw) | vs matched | Output |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
-    for work in ("sha256", "sieve", "sort", "scan", "fp_iter"):
-        h_raw, h_out = median_ms_checked(rounds, [compute_haste, work, str(mult)])
-        c_raw, c_out = median_ms_checked(rounds, [compute_rustc, work, str(mult)])
-        m_raw, m_out = median_ms_checked(rounds, [compute_rustc_matched, work, str(mult)])
-        if h_out != c_out or h_out != m_out:
-            print(f"MISMATCH on {work}: haste={h_out} rustc={c_out} matched={m_out}", file=sys.stderr)
-            sys.exit(1)
-        h_net = max(0.0, h_raw - h_base)
-        c_net = max(0.0, c_raw - c_base)
-        m_net = max(0.0, m_raw - m_base)
-        r_default = f"{h_net / max(c_net, 1e-3):.2f}x"
-        r_matched = f"{h_net / max(m_net, 1e-3):.2f}x"
-        print(
-            f"| `{work}` | {fmt_net_raw(h_net, h_raw)} | {fmt_net_raw(c_net, c_raw)} | {r_default} | "
-            f"{fmt_net_raw(m_net, m_raw)} | {r_matched} | exact match (`{h_out}`) |"
-        )
+    print(f"`rustc` flags: `{' '.join(rustc_variants['c'][1:])}`; matched adds `{' '.join(rustc_variants['m'][len(rustc_o3):])}`. "
+          f"`haste --release` uses host CPU features by default, so both `rustc` builds use `target-cpu=native`.")
+    print(f"Empty-main startup baseline (median of {baseline_rounds}, warmed): "
+          + " | ".join(f"{k} = {fmt_ms(base[k])}" for k in keys))
+    print_table(f"### AOT Codegen Runtime (net = raw − empty-main baseline, median (min–max) of {rounds}, warmed, scale={scale_label})",
+                ["Workload", "haste --release net", "rustc -O3 native net", "haste / -O3", "rustc matched net", "haste / matched", "raw median h / c / m", "Output"], rows)
+
+sections = {"build": bench_build, "self": bench_self, "compute": bench_compute}
+if os.name == "posix":
+    sections["live"] = bench_live
+workspace_root = os.environ.get("HASTE_BENCH_WORKSPACE")
+if workspace_root:
+    sections["workspace"] = lambda: bench_workspace(workspace_root)
+elif suite == "workspace":
+    sys.exit("workspace needs HASTE_BENCH_WORKSPACE, HASTE_BENCH_LEAF and HASTE_BENCH_PUBLIC")
+rustc_perf_root = os.environ.get("HASTE_RUSTC_PERF")
+if rustc_perf_root:
+    sections["rustc-perf"] = lambda: bench_rustc_perf(rustc_perf_root)
+elif suite == "rustc-perf":
+    sys.exit("rustc-perf needs HASTE_RUSTC_PERF set to a rust-lang/rustc-perf checkout")
+for name, run in sections.items():
+    if suite in ("all", name):
+        run()
 PYEOF
+printf '\nReceipt: %s\n' "$receipt_dir"
